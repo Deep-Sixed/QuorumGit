@@ -365,3 +365,112 @@ def test_cli_dispatch_once_and_alerts(env):
     acked = cli("room", "ack", alert_id, "--agent", OPERATOR)
     assert acked.returncode == 0, acked.stderr
     assert "no open alerts" in cli("room", "alerts").stdout
+
+
+# ------------------------------------------------------------- stopping
+
+
+def test_interrupted_turn_is_marked_uncertain_and_the_lease_released(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adapters, "run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        _drain(cfg)
+    view = _room_state(cfg)
+    assert view["live_delivery"]["state"] == "uncertain"
+    assert "interrupted" in view["live_delivery"]["error"]
+    assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+
+
+def _start_cli_dispatcher(cfg: Config) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-m", "quorumgit", "dispatch", "--poll-seconds", "0.2"],
+        env={**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+
+
+def _wait_for(path: Path, timeout: float = 20) -> None:
+    deadline = time.monotonic() + timeout
+    while not path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert path.exists(), f"{path} never appeared"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stop signals")
+def test_first_sigterm_finishes_the_current_turn_then_exits_cleanly(env):
+    import signal
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "SLOW", "beta": "CONTINUE"})
+    proc = _start_cli_dispatcher(cfg)
+    try:
+        _wait_for(prompts / "alpha-1.txt")  # alpha's turn is running
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 0, out
+    assert "stop requested" in out and "turn 1 by alpha" in out
+    view = _room_state(cfg)
+    assert [m["turn"] for m in view["messages"] if m["turn"]] == [1]
+    assert view["live_delivery"]["state"] == "pending"  # beta waits for next start
+    assert not (prompts / "beta-1.txt").exists()
+    assert rooms.alerts(conn) == []
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stop signals")
+def test_second_sigterm_interrupts_kills_the_agent_and_marks_uncertain(env):
+    import signal
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONTINUE"})
+    proc = _start_cli_dispatcher(cfg)
+    try:
+        _wait_for(prompts / "alpha-1.txt")
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 130, out
+    live = _room_state(cfg)["live_delivery"]
+    assert live["state"] == "uncertain"
+    pgid = conn.execute("SELECT worker_pgid FROM room_deliveries WHERE id = ?",
+                        (live["id"],)).fetchone()[0]
+    assert pgid and not _alive(pgid)
+    assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+
+
+def test_dispatch_status_reports_lease_waiting_rooms_and_alerts(env):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    cli_env = {**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)}
+
+    def status() -> str:
+        done = subprocess.run([sys.executable, "-m", "quorumgit", "dispatch", "--status"],
+                              capture_output=True, text=True, env=cli_env, check=False)
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    idle = status()
+    assert "not running (no lease)" in idle
+    assert "rooms waiting for a turn: 1 (r)" in idle
+    assert "open alerts: 0" in idle
+    holder = dispatcher.Dispatcher(cfg, holder="status-test")
+    try:
+        holder.acquire()
+        assert "running as status-test" in status()
+        conn.execute("UPDATE dispatcher_leases SET expires_at = unixepoch() - 5")
+        conn.commit()
+        assert "NOT running" in status()
+    finally:
+        holder.close()

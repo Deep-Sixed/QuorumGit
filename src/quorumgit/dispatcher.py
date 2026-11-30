@@ -64,6 +64,25 @@ class TurnResult:
     detail: str = ""
 
 
+def status(conn: Connection) -> dict:
+    """What an operator needs to see: the lease, waiting rooms, open alerts."""
+    now_row = conn.execute("SELECT unixepoch()").fetchone()
+    assert now_row is not None
+    lease = conn.execute(
+        "SELECT holder, acquired_at, expires_at FROM dispatcher_leases WHERE name = ?",
+        (LEASE_NAME,),
+    ).fetchone()
+    return {
+        "now": now_row[0],
+        "lease": None if lease is None else {
+            "holder": lease[0], "acquired_at": lease[1], "expires_at": lease[2],
+            "live": lease[2] > now_row[0],
+        },
+        "waiting_rooms": rooms.rooms_with_pending_turns(conn),
+        "open_alerts": len(rooms.alerts(conn)),
+    }
+
+
 def default_holder() -> str:
     return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
@@ -240,6 +259,15 @@ class Dispatcher:
             return self._failed(name, seat, delivery_id, fence, str(exc))
         except adapters.AdapterError as exc:
             return self._failed(name, seat, delivery_id, fence, str(exc))
+        except BaseException as exc:
+            # Interrupted mid-turn (a second stop signal, Ctrl-C): the adapter
+            # has killed the agent, which may already have had effects.
+            rooms.fail(self.conn, delivery_id, fence,
+                       f"dispatcher interrupted ({type(exc).__name__}); "
+                       "agent stopped mid-turn", uncertain=True)
+            self.conn.commit()
+            self.log(f"{name}: interrupted; {seat['agent']}'s turn marked uncertain")
+            raise
 
         # 3. FINALIZE
         try:

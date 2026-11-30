@@ -322,3 +322,33 @@ def test_cli_adapter_list_and_check(cfg):
     assert checked.stdout.rstrip().endswith("ok")
     missing = cli("adapter", "check", "absent")
     assert missing.returncode == 1 and "not found" in missing.stderr
+
+
+def test_interrupted_run_kills_the_agent_before_propagating(cfg, workdir):
+    profile = _install(cfg, "fake-hang-int", _profile_text("hang"))
+    pids: list[int] = []
+
+    def interrupt(pid: int) -> None:
+        pids.append(pid)
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        adapters.run(profile, "x", workdir=workdir, on_start=interrupt)
+    deadline = time.monotonic() + 10
+    while _alive(pids[0]) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _alive(pids[0]), "an interrupted run left its agent running"
+
+
+def test_probe_runs_the_profile_once_in_its_own_workdir(cfg, tmp_path):
+    profile = _install(cfg, "fake-probe", _profile_text("json"))
+    result = adapters.probe(profile, tmp_path / "probe-dir")
+    assert (tmp_path / "probe-dir").is_dir()
+    assert f"Received {len(adapters.PROBE_PROMPT)} chars" in result.text
+    assert result.native_session == "session-new-1"
+    env = {**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)}
+    cli = subprocess.run([sys.executable, "-m", "quorumgit", "adapter", "probe",
+                          "fake-probe"], capture_output=True, text=True, env=env,
+                         check=False)
+    assert cli.returncode == 0, cli.stderr
+    assert "replied in" in cli.stdout and "session reported" in cli.stdout

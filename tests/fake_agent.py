@@ -19,7 +19,8 @@ Reads the prompt from stdin and answers according to MODE:
               <FAKE_NAME>-<n>.txt and answers its n-th call with the n-th entry
               of $FAKE_STATUSES (comma-separated, last entry repeats):
               CONTINUE / CONSENSUS / BLOCKED, or HANG, CRASH, LOST (fail a
-              resume as if the session were gone), NOSTATUS
+              resume as if the session were gone), NOSTATUS, SLOW (wait
+              $FAKE_SLOW_SECONDS, default 3, then reply CONTINUE)
 
 The reply always ends with a status line so callers can exercise the full
 room protocol.
@@ -100,6 +101,9 @@ def main() -> int:
         status = statuses[min(calls, len(statuses) - 1)]
         if status == "HANG":
             time.sleep(600)
+        if status == "SLOW":
+            time.sleep(float(os.environ.get("FAKE_SLOW_SECONDS", "3")))
+            status = "CONTINUE"
         if status == "CRASH":
             print("fatal: simulated crash", file=sys.stderr)
             return 3
