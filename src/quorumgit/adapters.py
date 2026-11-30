@@ -463,18 +463,22 @@ def kill_process_group(pgid: int) -> bool:
         return done.returncode == 0
     try:
         os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return False
+    except (ProcessLookupError, PermissionError):
+        return False  # gone, or not ours to signal
     deadline = time.monotonic() + KILL_GRACE_SECONDS
     while time.monotonic() < deadline:
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
             return True
+        except PermissionError:
+            # macOS reports EPERM for a group whose only members are zombies
+            # (exited, not yet reaped): nothing left that can run.
+            return True
         time.sleep(0.1)
     try:
         os.killpg(pgid, signal.SIGKILL)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
     return True
 
