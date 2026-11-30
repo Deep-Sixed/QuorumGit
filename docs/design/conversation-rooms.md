@@ -81,10 +81,13 @@ rooms(id, name UNIQUE, topic, mode CHECK IN ('talk'),          -- 'work' later
   -- closed ⇔ outcome set ⇔ closed_at set (CHECKs)
 
 room_participants(id, room_id → rooms, agent_id → agents, seat INTEGER,
-                  adapter_profile TEXT, adapter_options JSON,
+                  adapter_profile TEXT,                    -- a name only (§13)
                   cursor_message_id INTEGER DEFAULT 0,     -- last message delivered
                   native_session TEXT NULL,                -- provider session/thread id
                   UNIQUE(room_id, seat), UNIQUE(room_id, agent_id))
+
+room_creators(agent_id PRIMARY KEY → agents, granted_by_agent_id → agents,
+              granted_at)                          -- §13 decision 2
 
 room_messages(id, room_id, turn INTEGER NULL, author_kind CHECK IN
               ('owner','participant','system'), participant_id NULL,
@@ -326,8 +329,9 @@ quorumgit room close <name>
 quorumgit dispatch [--once] [--poll-seconds 2]
 ```
 
-Creating and closing rooms requires the acting agent to be the room owner or an
-`operator`, enforced the same way `registry.require_operator` is today.
+Creating a room requires an operator or an agent an operator has authorized
+(§13, decision 2). Posting, re-queuing and closing require the room owner or an
+operator.
 
 **MCP (later):** a stdio server exposing the same functions —
 `room_create`, `room_post`, `room_show`, `room_list`, `room_close` — so an
@@ -386,15 +390,28 @@ identity and routing. QuorumGit does not listen on a network socket itself.
 Each milestone is its own PR with tests; README and `docs/agent-guide.md` are
 updated in the PR that changes user-visible behavior.
 
-## 13. Open questions for the owner
+## 13. Owner decisions (2026-11-30)
 
-1. **Notification on `blocked` / `uncertain`.** Audit event only, or also an
-   external notification (email, phone)? Which channel?
-2. **Who may create rooms?** Any registered agent, or operators only?
-3. **Instruction files.** Should rooms load no global instructions by default
-   (recommended), or a QuorumGit-supplied instruction file?
-4. **Budgets.** Turn limits are certain; should rooms also carry a token or
-   cost budget when the CLI reports usage?
-5. **Transcript retention.** Keep room transcripts forever (like audit), or
-   allow the owner to purge a closed room's message bodies while keeping
-   hashes?
+| # | Question | Decision | Lands in |
+|---|---|---|---|
+| 1 | Notification on `blocked` / `uncertain` | **Persistent alerts** in the store, readable through the CLI and later the API; **email optional**, configured by the operator. | Alerts with the dispatcher (milestone 3); email after the API |
+| 2 | Who may create rooms | **Operators, and agents an operator has explicitly authorized.** | Milestone 1 |
+| 3 | Global instruction files | **Disabled by default.** Rooms carry their own instructions (the briefing, §7); a profile loads a CLI's global instruction sources only if the operator opts in, where the CLI supports turning them off. | Milestone 2 profiles |
+| 4 | Budgets | **Turn limits mandatory**, **per-invocation execution timeouts mandatory**, token/cost limits optional where the CLI reports usage. | Turns: milestone 1. Timeouts: milestone 2. Usage: milestone 3+ |
+| 5 | Transcript retention | **Retained indefinitely by default.** Purging requires an explicit, owner-authorized retention policy, and keeps message hashes so the record stays verifiable. | After milestone 4 |
+
+### Standing safeguards
+
+These hold for every milestone and are review criteria for each PR:
+
+- Governance commands stay daemon-free; the dispatcher stays optional.
+- Room consensus never becomes owner authorization.
+- An `uncertain` execution is never retried automatically.
+- Transcripts stay append-only and every state transition is audited.
+- **Adapter profiles are trusted operator configuration.** Agents cannot
+  change their own invocation command, sandbox or permission flags,
+  environment, or credentials: a seat names a profile and nothing more, and
+  profiles live in an operator-controlled directory that QuorumGit refuses to
+  read if other users can write to it.
+- Native SQLite 3 (standard-library `sqlite3`) is the only storage backend.
+- Each milestone ships with its own regression tests.
