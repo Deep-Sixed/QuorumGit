@@ -1,0 +1,98 @@
+"""A stand-in agent CLI for adapter tests. Never calls a real provider.
+
+Usage: python fake_agent.py --mode MODE [--resume SESSION] [--out FILE]
+                            [--workdir DIR] [--pidfile FILE]
+
+Reads the prompt from stdin and answers according to MODE:
+
+  json        one JSON object: {"result": ..., "session_id": ..., "is_error": false}
+  jsonl       JSON-lines events, including unknown event types and a non-JSON line
+  outfile     JSON-lines with the session id; the reply goes to --out
+  error       one JSON object with is_error true
+  noreply     exits 0 but prints nothing useful
+  crash       prints to stderr and exits 3
+  lost        with --resume: "no session found" on stderr, exit 1
+  hang        sleeps far beyond any test timeout
+  spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
+  env         replies with which FAKE_* environment variables are present
+
+The reply always ends with a status line so callers can exercise the full
+room protocol.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def reply_text(prompt: str, args) -> str:
+    resumed = f"resumed {args.resume}" if args.resume else "new session"
+    return (
+        f"Received {len(prompt)} chars ({resumed}) in {os.path.basename(args.workdir or os.getcwd())}."
+        "\nSTATUS: CONTINUE"
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--mode", required=True)
+    parser.add_argument("--resume")
+    parser.add_argument("--out")
+    parser.add_argument("--workdir")
+    parser.add_argument("--pidfile")
+    args = parser.parse_args()
+    prompt = sys.stdin.read()
+    session = args.resume or "session-new-1"
+
+    if args.mode == "json":
+        print(json.dumps({"type": "result", "result": reply_text(prompt, args),
+                          "session_id": session, "is_error": False}))
+    elif args.mode == "jsonl":
+        print(json.dumps({"type": "thread.started", "thread_id": session}))
+        print("a progress line that is not JSON")
+        print(json.dumps({"type": "brand.new.event", "payload": {"x": 1}}))
+        print(json.dumps({"type": "item.completed", "text": "draft that must be ignored"}))
+        print(json.dumps({"type": "turn.completed", "text": reply_text(prompt, args)}))
+    elif args.mode == "outfile":
+        print(json.dumps({"type": "thread.started", "thread_id": session}))
+        assert args.out and os.path.isabs(args.out)
+        with open(args.out, "w", encoding="utf-8") as fh:
+            fh.write(reply_text(prompt, args))
+    elif args.mode == "error":
+        print(json.dumps({"result": "quota exhausted", "session_id": session,
+                          "is_error": True}))
+    elif args.mode == "noreply":
+        print(json.dumps({"session_id": session}))
+    elif args.mode == "crash":
+        print("fatal: simulated crash", file=sys.stderr)
+        return 3
+    elif args.mode == "lost":
+        if args.resume:
+            print(f"error: no session found with id {args.resume}", file=sys.stderr)
+            return 1
+        print(json.dumps({"result": reply_text(prompt, args), "session_id": session}))
+    elif args.mode == "hang":
+        time.sleep(600)
+    elif args.mode == "spawn":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        assert args.pidfile
+        with open(args.pidfile, "w", encoding="utf-8") as fh:
+            fh.write(str(child.pid))
+        time.sleep(600)
+    elif args.mode == "env":
+        present = sorted(k for k in os.environ if k.startswith("FAKE_"))
+        print(json.dumps({"result": "env: " + ",".join(present) + "\nSTATUS: CONTINUE",
+                          "session_id": session}))
+    else:
+        print(f"unknown mode {args.mode}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

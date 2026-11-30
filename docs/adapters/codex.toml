@@ -1,0 +1,65 @@
+# Example adapter profile: Codex CLI, talk mode (read-only discussion).
+#
+# Install as $QUORUMGIT_DATA_DIR/adapters/codex.toml (chmod 644, owned by the
+# user running quorumgit) and set `executable` to the output of
+# `command -v codex`. Validated against codex-cli 0.172.0 on 2026-11-30.
+#
+# Authentication is the CLI's own login (ChatGPT): no API key.
+#
+# Instruction isolation: Codex reads global instructions (AGENTS.md) from
+# CODEX_HOME, and neither --ignore-user-config nor project_doc_max_bytes=0
+# stops that (verified). So this profile points CODEX_HOME at a directory the
+# operator prepares containing ONLY a link to the real login file:
+#
+#     mkdir -p ~/.quorumgit/codex-home && chmod 700 ~/.quorumgit/codex-home
+#     ln -s ~/.codex/auth.json ~/.quorumgit/codex-home/auth.json
+#
+# Codex then has its login but no instructions or config; room sessions are
+# stored in that directory too. Never put a credential in this file.
+#
+# If `command -v codex` resolves to a Node script (`#!/usr/bin/env node`, the
+# npm install), a service whose PATH lacks Node cannot start it. Then set
+# `executable` to the absolute `node` binary and put the script's absolute
+# path first in both argument lists:
+#
+#     executable = "/path/to/node"
+#     new_session_args = ["/path/to/codex/bin/codex.js", "exec", ...]
+#     resume_args      = ["/path/to/codex/bin/codex.js", "exec", "resume", ...]
+#
+# (Validated that way on 2026-11-30 with PATH=/usr/local/bin:/usr/bin:/bin.)
+
+executable = "/usr/local/bin/codex"
+timeout_seconds = 600
+
+# exec                       non-interactive run, prompt from stdin ("-")
+# --json                     JSON-lines events; the session id is in thread.started
+# --skip-git-repo-check      rooms run in a plain working directory
+# sandbox_mode read-only     no writes, enforced by the Codex sandbox
+# approval_policy never      never stop to ask for approval
+# -o {out_file}              the authoritative final reply (absolute path; Codex
+#                            refuses paths containing "..")
+new_session_args = [
+    "exec", "--json", "--skip-git-repo-check",
+    "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
+    "-o", "{out_file}", "-C", "{workdir}", "-",
+]
+resume_args = [
+    "exec", "resume", "{session}", "--json", "--skip-git-repo-check",
+    "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
+    "-o", "{out_file}", "-",
+]
+
+[env]
+unset = ["OPENAI_API_KEY"]
+set = { CODEX_HOME = "/home/USER/.quorumgit/codex-home" }
+
+[result]
+source = "out_file"
+
+[session]
+source = "stdout_jsonl"
+path = "$.thread_id"
+match = { type = "thread.started" }
+
+[session_lost]
+stderr_contains = ["no rollout found for thread id"]

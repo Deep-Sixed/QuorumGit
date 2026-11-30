@@ -1,0 +1,545 @@
+"""Generic CLI adapter: invoke an agent's command-line program from a profile.
+
+QuorumGit contains no agent-specific logic. Everything that differs between
+agent CLIs — the executable, its arguments for a new or resumed session, the
+environment, and where the reply and the session id appear in its output — is
+declared in an **adapter profile**, a TOML file in an operator-controlled
+directory (``$QUORUMGIT_DATA_DIR/adapters/<name>.toml``). When a CLI changes
+its flags or output format, the fix is a profile edit, not a release.
+
+Profiles are trusted operator configuration. A room seat names a profile and
+nothing more, so an agent cannot change its own command, sandbox flags,
+environment, or credentials. On POSIX systems a profile (or its directory)
+that other users can write to is refused.
+
+This module owns process launch, the timeout, and cleanup; a profile cannot
+change those. The child runs in its own process group (POSIX) or process
+group (Windows), and a timeout kills the whole group and waits for it, so no
+descendant of a timed-out invocation is left running.
+
+Profile format::
+
+    executable = "/absolute/path/to/cli"
+    new_session_args = ["--flag", "{workdir}"]
+    resume_args = ["--resume", "{session}"]      # optional: no resume without it
+    timeout_seconds = 600                        # mandatory
+
+    [env]
+    unset = ["SOME_API_KEY"]                     # removed from the inherited environment
+    set = { SOME_HOME = "/operator/managed/dir" }
+
+    [result]                                     # where the authoritative reply is
+    source = "stdout_json"                       # stdout_json | stdout_jsonl | out_file
+    path = "$.result"                            # JSON path (not for out_file)
+    match = { type = "final" }                   # stdout_jsonl: last event with these fields
+    error_path = "$.is_error"                    # optional: truthy means the run failed
+
+    [session]                                    # where the resumable session id is
+    source = "stdout_json"                       # stdout_json | stdout_jsonl | none
+    path = "$.session_id"
+    match = { type = "started" }                 # stdout_jsonl: first event with these fields
+
+    [session_lost]
+    stderr_contains = ["no session found"]       # optional: resume target is gone
+
+Argument placeholders: ``{workdir}``, ``{session}`` (``resume_args`` only),
+and ``{out_file}`` (required somewhere in the arguments when
+``result.source = "out_file"``). Any other ``{...}`` is an error. Arguments
+are passed as a list, never through a shell; the prompt goes to stdin.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .config import Config
+
+PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
+_JSON_PATH = re.compile(r"^\$(\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_KNOWN_PLACEHOLDERS = {"workdir", "session", "out_file"}
+
+RESULT_SOURCES = ("stdout_json", "stdout_jsonl", "out_file")
+SESSION_SOURCES = ("stdout_json", "stdout_jsonl", "none")
+MAX_TIMEOUT_SECONDS = 24 * 60 * 60
+KILL_GRACE_SECONDS = 5.0
+
+
+class AdapterError(RuntimeError):
+    pass
+
+
+class ProfileError(AdapterError):
+    """A profile is missing, malformed, or not safely operator-controlled."""
+
+
+class InvocationFailed(AdapterError):
+    """The program exited non-zero, reported an error, or produced no reply."""
+
+
+class AdapterTimeout(AdapterError):
+    """The program exceeded its timeout; its whole process group was killed."""
+
+
+class SessionLost(AdapterError):
+    """A resume was requested but the agent's native session no longer exists."""
+
+
+@dataclass(frozen=True)
+class Extraction:
+    source: str
+    path: str | None = None
+    match: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    executable: str
+    new_session_args: tuple[str, ...]
+    resume_args: tuple[str, ...] | None
+    timeout_seconds: int
+    env_unset: tuple[str, ...]
+    env_set: Mapping[str, str]
+    result: Extraction
+    error_path: str | None
+    session: Extraction
+    session_lost_markers: tuple[str, ...]
+    source_path: Path | None = None
+
+
+@dataclass(frozen=True)
+class AdapterResult:
+    text: str
+    native_session: str | None
+    returncode: int
+    seconds: float
+
+
+# ------------------------------------------------------------------ loading
+
+
+def profiles_dir(cfg: Config) -> Path:
+    return cfg.data_dir / "adapters"
+
+
+def _check_operator_controlled(path: Path) -> None:
+    """Refuse a profile that someone other than its owner could have edited."""
+    if os.name != "posix":
+        return
+    for target in (path, path.parent):
+        info = target.stat()
+        if info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise ProfileError(
+                f"{target} is writable by other users; adapter profiles are "
+                "trusted configuration (chmod go-w)."
+            )
+        getuid = getattr(os, "getuid", None)
+        if getuid is not None and info.st_uid != getuid():
+            raise ProfileError(
+                f"{target} is not owned by the user running quorumgit."
+            )
+
+
+def load_profile(cfg: Config, name: str) -> Profile:
+    if not PROFILE_NAME.match(name):
+        raise ProfileError(
+            f"Invalid profile name {name!r}: letters, digits, '.', '_', '-'."
+        )
+    path = profiles_dir(cfg) / f"{name}.toml"
+    if not path.is_file():
+        raise ProfileError(f"Adapter profile not found: {path}")
+    _check_operator_controlled(path)
+    return parse_profile(name, path.read_text(encoding="utf-8"), source_path=path)
+
+
+def list_profiles(cfg: Config) -> list[str]:
+    directory = profiles_dir(cfg)
+    if not directory.is_dir():
+        return []
+    return sorted(p.stem for p in directory.glob("*.toml") if PROFILE_NAME.match(p.stem))
+
+
+def _string_list(value: Any, key: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ProfileError(f"{key} must be a list of strings.")
+    return tuple(value)
+
+
+def _placeholders(args: tuple[str, ...]) -> set[str]:
+    return {m for arg in args for m in _PLACEHOLDER.findall(arg)}
+
+
+def _json_path(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not _JSON_PATH.match(value):
+        raise ProfileError(f"{key} must be a JSON path like \"$.field.sub\".")
+    return value
+
+
+def _extraction(table: Any, key: str, sources: tuple[str, ...]) -> Extraction:
+    if not isinstance(table, dict):
+        raise ProfileError(f"[{key}] table is required.")
+    unknown = set(table) - {"source", "path", "match", "error_path"}
+    if unknown:
+        raise ProfileError(f"[{key}] has unknown keys: {sorted(unknown)}")
+    source = table.get("source")
+    if source not in sources:
+        raise ProfileError(f"{key}.source must be one of {', '.join(sources)}.")
+    if source in ("out_file", "none"):
+        if "path" in table or "match" in table:
+            raise ProfileError(f"{key}.source = {source!r} takes no path or match.")
+        return Extraction(source=source)
+    path = _json_path(table.get("path"), f"{key}.path")
+    match = table.get("match", {})
+    if not isinstance(match, dict):
+        raise ProfileError(f"{key}.match must be a table.")
+    if match and source != "stdout_jsonl":
+        raise ProfileError(f"{key}.match applies only to stdout_jsonl.")
+    return Extraction(source=source, path=path, match=dict(match))
+
+
+def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> Profile:
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ProfileError(f"Profile {name}: invalid TOML: {exc}") from exc
+    allowed = {"executable", "new_session_args", "resume_args", "timeout_seconds",
+               "prompt", "env", "result", "session", "session_lost"}
+    unknown = set(data) - allowed
+    if unknown:
+        raise ProfileError(f"Profile {name}: unknown keys {sorted(unknown)}")
+
+    executable = data.get("executable")
+    if not isinstance(executable, str) or not os.path.isabs(executable):
+        raise ProfileError(
+            f"Profile {name}: executable must be an absolute path (no PATH lookup)."
+        )
+    if data.get("prompt", "stdin") != "stdin":
+        raise ProfileError(f"Profile {name}: prompt must be \"stdin\".")
+
+    new_args = _string_list(data.get("new_session_args"), "new_session_args")
+    resume_args = (
+        _string_list(data["resume_args"], "resume_args")
+        if "resume_args" in data else None
+    )
+
+    timeout = data.get("timeout_seconds")
+    if (not isinstance(timeout, int) or isinstance(timeout, bool)
+            or not 1 <= timeout <= MAX_TIMEOUT_SECONDS):
+        raise ProfileError(
+            f"Profile {name}: timeout_seconds is mandatory, 1..{MAX_TIMEOUT_SECONDS}."
+        )
+
+    env = data.get("env", {})
+    if not isinstance(env, dict) or set(env) - {"unset", "set"}:
+        raise ProfileError(f"Profile {name}: [env] takes only 'unset' and 'set'.")
+    env_unset = _string_list(env.get("unset", []), "env.unset")
+    env_set = env.get("set", {})
+    if not isinstance(env_set, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in env_set.items()
+    ):
+        raise ProfileError(f"Profile {name}: env.set must map names to strings.")
+
+    result_table = data.get("result")
+    result = _extraction(result_table, "result", RESULT_SOURCES)
+    error_path = None
+    if isinstance(result_table, dict) and "error_path" in result_table:
+        if result.source == "out_file":
+            raise ProfileError(f"Profile {name}: result.error_path needs JSON output.")
+        error_path = _json_path(result_table["error_path"], "result.error_path")
+    session_table = data.get("session", {"source": "none"})
+    if isinstance(session_table, dict) and "error_path" in session_table:
+        raise ProfileError(f"Profile {name}: [session] takes no error_path.")
+    session = _extraction(session_table, "session", SESSION_SOURCES)
+
+    lost = data.get("session_lost", {})
+    if not isinstance(lost, dict) or set(lost) - {"stderr_contains"}:
+        raise ProfileError(f"Profile {name}: [session_lost] takes only stderr_contains.")
+    markers = _string_list(lost.get("stderr_contains", []), "session_lost.stderr_contains")
+
+    for label, args, allowed_names in (
+        ("new_session_args", new_args, {"workdir", "out_file"}),
+        ("resume_args", resume_args or (), _KNOWN_PLACEHOLDERS),
+    ):
+        used = _placeholders(args)
+        bad = used - allowed_names
+        if bad:
+            raise ProfileError(
+                f"Profile {name}: {label} uses unknown placeholders {sorted(bad)}."
+            )
+    if resume_args is not None and "session" not in _placeholders(resume_args):
+        raise ProfileError(f"Profile {name}: resume_args must include {{session}}.")
+    if resume_args is not None and session.source == "none":
+        raise ProfileError(f"Profile {name}: resume_args needs a [session] source.")
+    if result.source == "out_file":
+        for label, args in (("new_session_args", new_args),
+                            ("resume_args", resume_args)):
+            if args is not None and "out_file" not in _placeholders(args):
+                raise ProfileError(
+                    f"Profile {name}: result.source = \"out_file\" needs "
+                    f"{{out_file}} in {label}."
+                )
+
+    return Profile(
+        name=name,
+        executable=executable,
+        new_session_args=new_args,
+        resume_args=resume_args,
+        timeout_seconds=timeout,
+        env_unset=env_unset,
+        env_set=dict(env_set),
+        result=result,
+        error_path=error_path,
+        session=session,
+        session_lost_markers=markers,
+        source_path=source_path,
+    )
+
+
+# --------------------------------------------------------------- invocation
+
+
+def _substitute(args: tuple[str, ...], values: Mapping[str, str]) -> list[str]:
+    def one(arg: str) -> str:
+        return _PLACEHOLDER.sub(lambda m: values[m.group(1)], arg)
+
+    return [one(arg) for arg in args]
+
+
+def build_argv(
+    profile: Profile, *, workdir: Path, session: str | None, out_file: Path | None
+) -> list[str]:
+    if session is not None and profile.resume_args is None:
+        raise ProfileError(f"Profile {profile.name} cannot resume a session.")
+    args = profile.resume_args if session is not None else profile.new_session_args
+    assert args is not None
+    values = {"workdir": str(workdir)}
+    if session is not None:
+        values["session"] = session
+    if out_file is not None:
+        values["out_file"] = str(out_file)
+    return [profile.executable, *_substitute(args, values)]
+
+
+def build_env(profile: Profile, base: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base is None else base)
+    for name in profile.env_unset:
+        env.pop(name, None)
+    env.update(profile.env_set)
+    return env
+
+
+def _resolve(document: Any, path: str) -> Any:
+    node = document
+    for part in path[2:].split("."):
+        if not isinstance(node, dict) or part not in node:
+            return None
+        node = node[part]
+    return node
+
+
+def _json_document(stdout: str) -> Any:
+    try:
+        return json.loads(stdout)
+    except ValueError:
+        lines = [line for line in stdout.splitlines() if line.strip()]
+        if not lines:
+            return None
+        try:
+            return json.loads(lines[-1])
+        except ValueError:
+            return None
+
+
+def _jsonl_events(stdout: str) -> list[dict]:
+    events = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # tolerate interleaved non-JSON lines
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _matching(events: list[dict], match: Mapping[str, Any]) -> list[dict]:
+    return [e for e in events if all(e.get(k) == v for k, v in match.items())]
+
+
+def _extract(extraction: Extraction, stdout: str, *, last: bool) -> Any:
+    assert extraction.path is not None
+    if extraction.source == "stdout_json":
+        return _resolve(_json_document(stdout), extraction.path)
+    events = _matching(_jsonl_events(stdout), extraction.match)
+    ordered = reversed(events) if last else iter(events)
+    for event in ordered:
+        value = _resolve(event, extraction.path)
+        if value is not None:
+            return value
+    return None
+
+
+def parse_output(
+    profile: Profile, stdout: str, *, out_file_text: str | None
+) -> tuple[str, str | None]:
+    """The reply text and session id, from the fields the profile declares only."""
+    if (
+        profile.error_path
+        and profile.result.source == "stdout_json"
+        and _resolve(_json_document(stdout), profile.error_path)
+    ):
+        detail = _extract(profile.result, stdout, last=True)
+        raise InvocationFailed(
+            f"{profile.name} reported an error: {str(detail)[:500]}"
+        )
+    if profile.result.source == "out_file":
+        text = out_file_text
+    else:
+        value = _extract(profile.result, stdout, last=True)
+        text = value if isinstance(value, str) else None
+    if text is None or not text.strip():
+        raise InvocationFailed(f"{profile.name} produced no reply.")
+    session = None
+    if profile.session.source != "none":
+        value = _extract(profile.session, stdout, last=False)
+        session = str(value) if value is not None else None
+    return text, session
+
+
+_POSIX = os.name == "posix"
+# Windows: a new process group so taskkill /T can reach every descendant.
+_CREATIONFLAGS = 0 if _POSIX else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+
+def kill_group(proc: subprocess.Popen) -> None:
+    """Terminate the process and every descendant, then reap it."""
+    # sys.platform (not os.name) so type checkers narrow per platform.
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True, check=False,
+        )
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=KILL_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    proc.wait()
+
+
+def run(
+    profile: Profile,
+    prompt: str,
+    *,
+    workdir: Path,
+    session: str | None = None,
+    on_start: Callable[[int], None] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> AdapterResult:
+    """Invoke the profile's program once and return its authoritative reply.
+
+    ``on_start`` receives the child's process-group id as soon as it exists,
+    so a caller can record it before waiting (and kill it after a crash).
+    """
+    workdir = Path(os.path.abspath(workdir))
+    scratch = Path(tempfile.mkdtemp(prefix="quorumgit-adapter-"))
+    out_file = scratch / "reply.txt" if profile.result.source == "out_file" else None
+    argv = build_argv(profile, workdir=workdir, session=session, out_file=out_file)
+    started = time.monotonic()
+    try:
+        try:
+            proc: subprocess.Popen[bytes] = subprocess.Popen(
+                argv,
+                cwd=workdir,
+                env=build_env(profile, base_env),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=_POSIX,
+                creationflags=_CREATIONFLAGS,
+            )
+        except OSError as exc:
+            raise InvocationFailed(f"{profile.name}: cannot start {argv[0]}: {exc}") from exc
+        if on_start is not None:
+            on_start(proc.pid)
+        try:
+            out, err = proc.communicate(prompt.encode("utf-8"),
+                                        timeout=profile.timeout_seconds)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            raise AdapterTimeout(
+                f"{profile.name} exceeded {profile.timeout_seconds}s; "
+                f"process group {proc.pid} killed."
+            ) from None
+        stdout = out.decode("utf-8", errors="replace")
+        stderr = err.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            if session is not None and any(m in stderr or m in stdout
+                                           for m in profile.session_lost_markers):
+                raise SessionLost(f"{profile.name}: session {session} no longer exists.")
+            raise InvocationFailed(
+                f"{profile.name} exited {proc.returncode}: {stderr.strip()[-500:]}"
+            )
+        out_text = None
+        if out_file is not None and out_file.is_file():
+            out_text = out_file.read_text(encoding="utf-8", errors="replace")
+        text, new_session = parse_output(profile, stdout, out_file_text=out_text)
+        return AdapterResult(
+            text=text,
+            native_session=new_session or session,
+            returncode=proc.returncode,
+            seconds=round(time.monotonic() - started, 3),
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def check(profile: Profile) -> list[str]:
+    """Static problems with an installed profile (never runs the program)."""
+    problems = []
+    exe = Path(profile.executable)
+    if not exe.is_file():
+        problems.append(f"executable not found: {exe}")
+    elif os.name == "posix" and not os.access(exe, os.X_OK):
+        problems.append(f"executable is not executable: {exe}")
+    for key in profile.env_set:
+        if key.upper().endswith(("KEY", "TOKEN", "SECRET", "PASSWORD")):
+            problems.append(
+                f"env.set {key} looks like a credential; profiles must not hold "
+                "secrets — supply them to the dispatcher's environment instead"
+            )
+    return problems
+
+
+__all__ = [
+    "AdapterError", "AdapterResult", "AdapterTimeout", "InvocationFailed",
+    "Profile", "ProfileError", "SessionLost", "build_argv", "build_env", "check",
+    "kill_group", "list_profiles", "load_profile", "parse_output", "parse_profile",
+    "profiles_dir", "run",
+]
