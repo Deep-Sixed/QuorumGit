@@ -7,6 +7,7 @@ the suite never needs a real agent CLI, network access, or credentials.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -265,9 +266,10 @@ def test_profile_writable_by_others_is_refused(cfg):
         adapters.load_profile(cfg, "loose")
 
 
-def test_check_reports_missing_executable_and_credential_like_env(cfg):
+def test_check_reports_missing_executable_and_credential_like_env(cfg, tmp_path):
+    missing = tmp_path / "nonexistent" / "agent-cli"  # absolute on every OS
     profile = adapters.parse_profile("p", (
-        "executable = '/nonexistent/agent-cli'\nnew_session_args = []\n"
+        f"executable = '{missing}'\nnew_session_args = []\n"
         "timeout_seconds = 5\n[env]\nset = { SERVICE_API_KEY = 'x' }\n" + JSON_RESULT))
     problems = adapters.check(profile)
     assert any("executable not found" in p for p in problems)
@@ -294,7 +296,11 @@ def test_resume_without_resume_args_is_refused(cfg, workdir):
     ids=lambda p: p.stem,
 )
 def test_documented_example_profiles_are_valid(path):
-    profile = adapters.parse_profile(path.stem, path.read_text(encoding="utf-8"))
+    # The examples' executables are POSIX placeholders the operator replaces
+    # (not absolute on Windows); everything else must parse as written.
+    text = re.sub(r"(?m)^executable = .*$", f"executable = '{sys.executable}'",
+                  path.read_text(encoding="utf-8"))
+    profile = adapters.parse_profile(path.stem, text)
     assert profile.resume_args is not None
     assert profile.session_lost_markers
     assert profile.env_unset, "examples must drop provider API keys"
