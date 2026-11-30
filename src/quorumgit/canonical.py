@@ -3,6 +3,30 @@
 Every hashed artifact in QuorumGit (approval operations, handoff records)
 goes through this single implementation so hashes are reproducible across
 processes and time.
+
+Conforms to RFC 8785 (JSON Canonicalization Scheme) under a restricted
+profile: strings, booleans, null, integers within +/-(2**53-1), arrays, and
+objects with string keys. The implementation is self-contained rather than
+imported from a shared package: QuorumGit is independently distributable, and
+a dependency for ~40 lines costs more than it saves. Conformance is proved
+against committed vectors (tests/vectors/canonicalization.json), not against
+another live implementation.
+
+Compatibility with hashes produced by the previous implementation
+(``json.dumps(sort_keys=True)``):
+
+* Every in-profile payload whose object keys do not mix a BMP character at or
+  above U+E000 with an astral character (above U+FFFF) at the same position
+  canonicalizes byte-identically, so its ``operation_hash`` is unchanged.
+  Object members are now ordered by UTF-16 code unit, as JCS requires, and the
+  two collations differ only in that case.
+* Out-of-profile payloads now raise :class:`CanonicalError` instead of being
+  serialized. The previous implementation accepted floats (whose ``repr``
+  differs from ECMAScript ``Number::toString``), integers beyond
+  +/-(2**53-1), non-string keys, and ``NaN``, the last emitting a literal
+  ``NaN`` token, which is not valid JSON, and hashing it anyway. An approval
+  recorded with such an operation can no longer be matched or consumed; it
+  fails closed.
 """
 
 from __future__ import annotations
@@ -14,13 +38,62 @@ from typing import Any
 
 HASH_PATTERN = re.compile(r"^sha256:[a-f0-9]{64}$")
 
+MAX_SAFE_INT = 2**53 - 1
+MIN_SAFE_INT = -(2**53 - 1)
+
+
+class CanonicalError(ValueError):
+    """Payload cannot be canonicalized reproducibly under the RFC 8785 profile."""
+
+
+def _utf16_order(key: str) -> bytes:
+    """JCS member ordering: by UTF-16 code unit, not code point."""
+    return key.encode("utf-16-be")
+
+
+def _prepare(value: Any, path: str = "$") -> Any:
+    """Validate against the profile and impose JCS member order."""
+    if value is None or isinstance(value, (str, bool)):
+        return value  # bool first: it is an int subclass
+
+    if isinstance(value, int):
+        if not (MIN_SAFE_INT <= value <= MAX_SAFE_INT):
+            raise CanonicalError(
+                f"{path}: integer {value} outside +/-(2**53-1); JCS number "
+                f"formatting is not guaranteed to agree beyond that range"
+            )
+        return value
+
+    if isinstance(value, float):
+        raise CanonicalError(
+            f"{path}: floats are outside the profile — Python repr() and "
+            f"ECMAScript Number::toString disagree on some doubles. Express "
+            f"ratios as two integers."
+        )
+
+    if isinstance(value, (list, tuple)):
+        # Array order is semantic and is preserved.
+        return [_prepare(v, f"{path}[{i}]") for i, v in enumerate(value)]
+
+    if isinstance(value, dict):
+        for key in value:  # check before sorting; sorted() maps the key fn first
+            if not isinstance(key, str):
+                raise CanonicalError(
+                    f"{path}: object keys must be strings, got "
+                    f"{type(key).__name__} ({key!r})"
+                )
+        return {k: _prepare(value[k], f"{path}.{k}") for k in sorted(value, key=_utf16_order)}
+
+    raise CanonicalError(f"{path}: unsupported type {type(value).__name__}")
+
 
 def canonical_json(payload: dict[str, Any]) -> bytes:
     return json.dumps(
-        payload,
-        sort_keys=True,
+        _prepare(payload),
         separators=(",", ":"),
         ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=False,  # ordering already applied, in UTF-16 order
     ).encode("utf-8")
 
 

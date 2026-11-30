@@ -1,0 +1,141 @@
+{
+  "schema": "evecor.notary.vectors.v1",
+  "profile": "RFC 8785 (JCS), EVECOR profile",
+  "accept": [
+    {
+      "name": "utf16_vs_codepoint_ordering",
+      "why": "UTF-16 vs code-point key order. A BMP key above U+E000 against an astral key is the ONLY case where the two collations disagree; a fixture of ASCII+astral keys passes under both and proves nothing.",
+      "input": {
+        "a": 1,
+        "": 2,
+        "🚀": 3
+      },
+      "canonical": "{\"a\":1,\"🚀\":3,\"\":2}",
+      "digest": "sha256:1de179ec59932b112e017877c5d5222879de0fd0dfed6bc68f8f10dea23aba90"
+    },
+    {
+      "name": "bmp_boundary_keys",
+      "why": "Keys straddling the surrogate range boundary (U+D7FF / U+E000).",
+      "input": {
+        "": 1,
+        "퟿": 2,
+        "𐀀": 3
+      },
+      "canonical": "{\"퟿\":2,\"𐀀\":3,\"\":1}",
+      "digest": "sha256:de905b5a1f689561a45784a39fbf6b46e3fb5d132231f009f9e1fd2f07a864f0"
+    },
+    {
+      "name": "nested_object_ordering",
+      "why": "Ordering applies at every depth.",
+      "input": {
+        "z": {
+          "y": 1,
+          "b": 2
+        },
+        "a": {
+          "": 1,
+          "b": 2
+        }
+      },
+      "canonical": "{\"a\":{\"b\":2,\"\":1},\"z\":{\"b\":2,\"y\":1}}",
+      "digest": "sha256:8035b2fe5e7b52d431153f9f37e3ed8e57c6ad406a17ffd3f57062ca7a7c1f19"
+    },
+    {
+      "name": "array_order_preserved",
+      "why": "Array order is semantic and MUST survive.",
+      "input": {
+        "pipeline": [
+          "ingest",
+          "validate",
+          "commit"
+        ],
+        "n": [
+          3,
+          1,
+          2
+        ]
+      },
+      "canonical": "{\"n\":[3,1,2],\"pipeline\":[\"ingest\",\"validate\",\"commit\"]}",
+      "digest": "sha256:bf92811cccdb0f75b456eb1199382c8750fa9d1e810ab680aa967e526fdc4545"
+    },
+    {
+      "name": "empty_containers",
+      "why": "Empty object and array.",
+      "input": {
+        "o": {},
+        "a": [],
+        "nested": [
+          {},
+          []
+        ]
+      },
+      "canonical": "{\"a\":[],\"nested\":[{},[]],\"o\":{}}",
+      "digest": "sha256:544bb182bd2aed7402317137a772c2475b94617dcae6485014b34c1932394d54"
+    },
+    {
+      "name": "integer_bounds",
+      "why": "Both ends of the double-safe range.",
+      "input": {
+        "max": 9007199254740991,
+        "min": -9007199254740991,
+        "zero": 0
+      },
+      "canonical": "{\"max\":9007199254740991,\"min\":-9007199254740991,\"zero\":0}",
+      "digest": "sha256:b7b2401ddca2165824e98c61890c0aaec470258d3119dd265d02be9438bf47e6"
+    },
+    {
+      "name": "bool_and_null",
+      "why": "JSON literals; bool must not be treated as int.",
+      "input": {
+        "t": true,
+        "f": false,
+        "n": null
+      },
+      "canonical": "{\"f\":false,\"n\":null,\"t\":true}",
+      "digest": "sha256:22e00dc2f7b01420f940fbdbfbdf34fa0667cc6500186495023ba37722cbd05e"
+    },
+    {
+      "name": "string_escapes",
+      "why": "Control chars escaped; solidus and non-ASCII NOT escaped.",
+      "input": {
+        "s": "Line1\nLine2\tTab",
+        "u": "https://evecor.internal",
+        "e": "café → ω"
+      },
+      "canonical": "{\"e\":\"café → ω\",\"s\":\"Line1\\nLine2\\tTab\",\"u\":\"https://evecor.internal\"}",
+      "digest": "sha256:ae3216b38c0f2f3aeb24b8cda9f16f9ee6d1f1a3227f37d630eaf136716bd001"
+    }
+  ],
+  "reject": [
+    {
+      "name": "float_value",
+      "why": "Python repr() and ECMAScript Number::toString disagree on some doubles.",
+      "input": "{'x': 1.5}",
+      "error_contains": "float values are outside the EVECOR prof"
+    },
+    {
+      "name": "integer_above_safe_range",
+      "why": "Beyond 2**53-1 the JCS number form is not guaranteed.",
+      "input": "{'x': 9007199254740992}",
+      "error_contains": "integer 9007199254740992 outside the dou"
+    },
+    {
+      "name": "non_string_key",
+      "why": "JSON object keys are strings.",
+      "input": "{1: 'a'}",
+      "error_contains": "object keys must be strings, got int (1)"
+    },
+    {
+      "name": "nan",
+      "why": "NaN is not JSON.",
+      "input": "{'x': nan}",
+      "error_contains": "float values are outside the EVECOR prof"
+    },
+    {
+      "name": "unsupported_type",
+      "why": "bytes has no JSON form.",
+      "input": "{'x': b'a'}",
+      "error_contains": "unsupported type bytes"
+    }
+  ]
+}
