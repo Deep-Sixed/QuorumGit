@@ -18,6 +18,7 @@ from . import (
     git_objects,
     handoff,
     registry,
+    rooms,
     store,
     trees,
     work,
@@ -721,6 +722,106 @@ def cmd_audit(args, cfg) -> int:
     return 0
 
 
+# ------------------------------------------------------------- room commands
+
+
+def _body(text: str) -> str:
+    """A message body: the argument itself, or stdin when it is '-'."""
+    return sys.stdin.read() if text == "-" else text
+
+
+def _seat(spec: str) -> tuple[str, str]:
+    agent, _, profile = spec.partition(":")
+    if not agent:
+        raise SystemExit(f"Invalid --seat {spec!r}: expected <agent>[:<profile>].")
+    return agent, profile or rooms.MANUAL_PROFILE
+
+
+def cmd_room_create(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.create_room(
+            conn, args.name, args.topic, owner=_agent(args, cfg),
+            seats=[_seat(s) for s in args.seat], max_turns=args.max_turns,
+            min_turns=args.min_turns, max_attempts=args.max_attempts,
+        )
+        conn.commit()
+    print(f"room {room['name']} created: {len(args.seat)} seats, "
+          f"max {room['max_turns']} turns, owner {room['owner']}")
+    return 0
+
+
+def cmd_room_post(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        result = rooms.post(conn, args.name, _body(args.text), author=_agent(args, cfg))
+        conn.commit()
+    queued = result["queued_delivery"]
+    print(f"message {result['message_id']} posted"
+          + (f"; delivery {queued} queued" if queued else ""))
+    return 0
+
+
+def cmd_room_reply(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        result = rooms.reply(conn, args.name, _body(args.text), agent=_agent(args, cfg))
+        conn.commit()
+    print(f"turn {result['turn']} recorded ({result['status']})"
+          + (f"; room closed: {result['outcome']}" if result["outcome"] else ""))
+    return 0
+
+
+def cmd_room_show(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        view = rooms.show(conn, args.name)
+    if args.json:
+        print(json.dumps(view, indent=2, ensure_ascii=False))
+        return 0
+    room = view["room"]
+    print(f"room {room['name']} [{room['status']}"
+          + (f": {room['outcome']}" if room["outcome"] else "")
+          + f"] turns {room['turns_reserved']}/{room['max_turns']}"
+          f"  owner {room['owner']}")
+    print(f"topic: {room['topic']}")
+    print("seats: " + ", ".join(
+        f"{p['seat']}={p['agent']}({p['adapter_profile']})"
+        for p in view["participants"]))
+    for m in view["messages"]:
+        who = m["agent"] if m["author_kind"] == "participant" else m["author_kind"]
+        head = f"--- #{m['id']} {who}"
+        if m["turn"] is not None:
+            head += f" turn {m['turn']} [{m['status']}]"
+        print(head)
+        print(m["body"].rstrip())
+    live = view["live_delivery"]
+    if live:
+        print(f"--- next: {live['agent']} (delivery {live['id']}, {live['state']})")
+    return 0
+
+
+def cmd_room_list(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        for room in rooms.list_rooms(conn):
+            print(f"{room['id']}\t{room['name']}\t{room['status']}"
+                  f"\t{room['outcome'] or '-'}"
+                  f"\t{room['turns_reserved']}/{room['max_turns']}")
+    return 0
+
+
+def cmd_room_requeue(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        result = rooms.requeue(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"delivery {result['delivery']} re-queued")
+    return 0
+
+
+def cmd_room_close(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.close_room(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"room {room['name']} closed ({room['outcome']})")
+    return 0
+
+
 # ------------------------------------------------------------------- parser
 
 
@@ -939,6 +1040,45 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--entity-id", type=int),
         sp.add_argument("--limit", type=int, default=100),
     ))
+    room = sub.add_parser("room").add_subparsers(dest="sub", required=True)
+    add("create", cmd_room_create, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--topic", required=True),
+        sp.add_argument("--seat", action="append", required=True,
+                        metavar="AGENT[:PROFILE]",
+                        help="seat an agent; repeat in turn order "
+                             f"(profile defaults to {rooms.MANUAL_PROFILE!r})"),
+        sp.add_argument("--max-turns", type=int, default=rooms.DEFAULT_MAX_TURNS),
+        sp.add_argument("--min-turns", type=int, default=rooms.DEFAULT_MIN_TURNS),
+        sp.add_argument("--max-attempts", type=int,
+                        default=rooms.DEFAULT_MAX_ATTEMPTS),
+        sp.add_argument("--agent", help="room owner"),
+    ), parent=room)
+    add("post", cmd_room_post, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("text", help="message text, or '-' to read stdin"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("reply", cmd_room_reply, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("text", help="reply text, or '-' to read stdin; its "
+                                     "last line must be STATUS: CONTINUE|"
+                                     "CONSENSUS|BLOCKED"),
+        sp.add_argument("--agent", help="the seated agent whose turn it is"),
+    ), parent=room)
+    add("show", cmd_room_show, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--json", action="store_true"),
+    ), parent=room)
+    add("list", cmd_room_list, parent=room)
+    add("requeue", cmd_room_requeue, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("close", cmd_room_close, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
     return p
 
 
@@ -954,6 +1094,7 @@ def main(argv: list[str] | None = None) -> int:
         trees.WorktreeError,
         gate.GateError,
         handoff.HandoffError,
+        rooms.RoomError,
         config.ConfigError,
         git_objects.GitObjectError,
     ) as exc:
