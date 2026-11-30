@@ -453,6 +453,44 @@ def kill_group(proc: subprocess.Popen) -> None:
     proc.wait()
 
 
+def kill_process_group(pgid: int) -> bool:
+    """Kill a process group recorded earlier (no Popen object). True if found."""
+    if sys.platform == "win32":
+        done = subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pgid)],
+            capture_output=True, check=False,
+        )
+        return done.returncode == 0
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return False
+    deadline = time.monotonic() + KILL_GRACE_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    return True
+
+
+def boot_time() -> int | None:
+    """When this machine last booted (Linux), to avoid killing a reused PID."""
+    try:
+        with open("/proc/stat", encoding="ascii") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+    except OSError:
+        pass
+    return None
+
+
 def run(
     profile: Profile,
     prompt: str,
