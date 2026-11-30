@@ -16,6 +16,17 @@
 #
 # Codex then has its login but no instructions or config; room sessions are
 # stored in that directory too. Never put a credential in this file.
+#
+# If `command -v codex` resolves to a Node script (`#!/usr/bin/env node`, the
+# npm install), a service whose PATH lacks Node cannot start it. Then set
+# `executable` to the absolute `node` binary and put the script's absolute
+# path first in both argument lists:
+#
+#     executable = "/path/to/node"
+#     new_session_args = ["/path/to/codex/bin/codex.js", "exec", ...]
+#     resume_args      = ["/path/to/codex/bin/codex.js", "exec", "resume", ...]
+#
+# (Validated that way on 2026-11-30 with PATH=/usr/local/bin:/usr/bin:/bin.)
 
 executable = "/usr/local/bin/codex"
 timeout_seconds = 600

@@ -298,3 +298,21 @@ def test_documented_example_profiles_are_valid(path):
     assert profile.resume_args is not None
     assert profile.session_lost_markers
     assert profile.env_unset, "examples must drop provider API keys"
+
+
+def test_cli_adapter_list_and_check(cfg):
+    _install(cfg, "fake-json", _profile_text("json"))
+    env = {**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)}
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "-m", "quorumgit", *args],
+                              capture_output=True, text=True, env=env, check=False)
+
+    listed = cli("adapter", "list")
+    assert listed.returncode == 0 and "fake-json" in listed.stdout
+    checked = cli("adapter", "check", "fake-json")
+    assert checked.returncode == 0, checked.stderr
+    assert '"--resume", "<session>"' in checked.stdout
+    assert checked.stdout.rstrip().endswith("ok")
+    missing = cli("adapter", "check", "absent")
+    assert missing.returncode == 1 and "not found" in missing.stderr
