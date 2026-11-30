@@ -305,6 +305,8 @@ quorumgit room reply db-choice - --agent agent-one < reply.txt   # its turn: sea
 quorumgit room show db-choice
 ```
 
+Rooms are created by operators and by agents an operator has authorized (`quorumgit room allow-creator <agent>`); until the first operator exists, the store is in bootstrap mode and anyone may, as with other administrative actions. A seat names an adapter profile and nothing else — agents cannot change how they are invoked.
+
 Every reply must end with a status line as its **exact final non-blank line**: `STATUS: CONTINUE`, `STATUS: CONSENSUS`, or `STATUS: BLOCKED`. A room closes with one recorded outcome:
 
 | Outcome | When |
@@ -361,8 +363,9 @@ In this version turns are submitted with `room reply`. An optional dispatcher th
 | `quorumgit room show <name> [--json]` / `room list` | Read a room's transcript, seats, and next turn / list rooms |
 | `quorumgit room requeue <name>` | Re-queue an `uncertain` turn after checking it (owner or operator) |
 | `quorumgit room close <name>` | Close a room (owner or operator) |
+| `quorumgit room allow-creator <agent> [--remove]` | Authorize a non-operator agent to create rooms (operator only) |
 
-`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close`, and the operator actions `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
+`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
 
 `quorumgit doctor` only checks worktree paths already recorded by QuorumGit. It reports:
 

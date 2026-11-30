@@ -814,6 +814,16 @@ def cmd_room_requeue(args, cfg) -> int:
     return 0
 
 
+def cmd_room_allow_creator(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        rooms.set_room_creator(conn, args.name, allowed=not args.remove,
+                               actor=getattr(args, "agent", None) or cfg.agent)
+        conn.commit()
+    verb = "may no longer" if args.remove else "may now"
+    print(f"agent {args.name} {verb} create rooms")
+    return 0
+
+
 def cmd_room_close(args, cfg) -> int:
     with store.session(cfg) as conn:
         room = rooms.close_room(conn, args.name, actor=_agent(args, cfg))
@@ -1074,6 +1084,11 @@ def build_parser() -> argparse.ArgumentParser:
     add("requeue", cmd_room_requeue, lambda sp: (
         sp.add_argument("name"),
         sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("allow-creator", cmd_room_allow_creator, lambda sp: (
+        sp.add_argument("name", help="agent to authorize"),
+        sp.add_argument("--remove", action="store_true"),
+        sp.add_argument("--agent", help="operator making the change"),
     ), parent=room)
     add("close", cmd_room_close, lambda sp: (
         sp.add_argument("name"),

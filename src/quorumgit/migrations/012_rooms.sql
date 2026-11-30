@@ -39,14 +39,25 @@ CREATE TABLE rooms (
     CHECK ((status = 'closed') = (closed_at IS NOT NULL))
 );
 
+-- Agents an operator has authorized to create rooms. Operators may always
+-- create rooms; until the first operator exists the store is in bootstrap
+-- mode, as for every other administrative action.
+-- quorumgit-statement
+CREATE TABLE room_creators (
+    agent_id INTEGER PRIMARY KEY REFERENCES agents(id),
+    granted_by_agent_id INTEGER REFERENCES agents(id),
+    granted_at INTEGER NOT NULL DEFAULT (unixepoch())
+);
+
 -- quorumgit-statement
 CREATE TABLE room_participants (
     id INTEGER PRIMARY KEY,
     room_id INTEGER NOT NULL REFERENCES rooms(id),
     agent_id INTEGER NOT NULL REFERENCES agents(id),
     seat INTEGER NOT NULL CHECK (seat >= 0),
+    -- A seat names an operator-controlled adapter profile and nothing more:
+    -- no per-seat command, sandbox, environment or credential override.
     adapter_profile TEXT NOT NULL CHECK (adapter_profile <> ''),
-    adapter_options TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(adapter_options)),
     -- Highest room_messages.id already delivered to this participant.
     cursor_message_id INTEGER NOT NULL DEFAULT 0 CHECK (cursor_message_id >= 0),
     native_session TEXT,

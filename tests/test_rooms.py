@@ -14,7 +14,8 @@ import uuid
 
 import pytest
 
-from quorumgit import audit, rooms
+from quorumgit import audit, registry, rooms, store
+from quorumgit.config import Config
 from tests.conftest import ensure_agent
 
 C = "STATUS: CONTINUE"
@@ -22,9 +23,18 @@ OK = "STATUS: CONSENSUS"
 BLOCK = "STATUS: BLOCKED"
 
 
+ADMIN = "room-admin"
+
+
+def _authorize(conn, agent: str) -> None:
+    ensure_agent(conn, ADMIN, "operator")
+    rooms.set_room_creator(conn, agent, allowed=True, actor=ADMIN)
+
+
 def _room(conn, *, seats=("alpha", "beta"), owner="owner", **limits) -> str:
     for agent in (owner, *seats):
         ensure_agent(conn, agent)
+    _authorize(conn, owner)
     name = f"room-{uuid.uuid4().hex[:8]}"
     rooms.create_room(
         conn, name, "Choose a storage engine", owner=owner,
@@ -81,6 +91,7 @@ def test_status_token_must_be_the_exact_final_line(body, expected):
 def test_create_requires_two_distinct_seats_and_registered_agents(conn):
     ensure_agent(conn, "owner")
     ensure_agent(conn, "alpha")
+    _authorize(conn, "owner")
     with pytest.raises(rooms.RoomError, match="at least two"):
         rooms.create_room(conn, "r-one", "t", owner="owner", seats=[("alpha", "m")])
     with pytest.raises(rooms.RoomError, match="only one seat"):
@@ -246,6 +257,37 @@ def test_native_session_is_recorded_on_completion(conn):
 # ------------------------------------------------------------ permissions
 
 
+def test_only_operators_and_authorized_agents_may_create_rooms(conn):
+    ensure_agent(conn, ADMIN, "operator")
+    for agent in ("worker-x", "a1", "a2"):
+        ensure_agent(conn, agent)
+    seats = [("a1", "manual"), ("a2", "manual")]
+    with pytest.raises(rooms.RoomError, match="must authorize"):
+        rooms.create_room(conn, "r-denied", "t", owner="worker-x", seats=seats)
+    with pytest.raises(Exception, match="requires an operator"):
+        rooms.set_room_creator(conn, "worker-x", allowed=True, actor="a1")
+    rooms.set_room_creator(conn, "worker-x", allowed=True, actor=ADMIN)
+    rooms.create_room(conn, "r-allowed", "t", owner="worker-x", seats=seats)
+    rooms.set_room_creator(conn, "worker-x", allowed=False, actor=ADMIN)
+    assert not rooms.may_create_rooms(conn, "worker-x")
+    rooms.create_room(conn, "r-by-operator", "t", owner=ADMIN, seats=seats)
+
+
+def test_bootstrap_store_without_operators_allows_room_creation(tmp_path):
+    local = Config(data_dir=tmp_path / "bootstrap", agent=None)
+    store.migrate(local)
+    conn = store.connect(local)
+    try:
+        for agent in ("first", "a1", "a2"):
+            registry.add_agent(conn, agent)
+        rooms.create_room(conn, "r", "t", owner="first",
+                          seats=[("a1", "manual"), ("a2", "manual")])
+    finally:
+        conn.close()
+        store.destroy(local)
+
+
+
 def test_only_owner_or_operator_may_post_or_close(conn):
     name = _room(conn)
     ensure_agent(conn, "stranger")
@@ -339,6 +381,7 @@ def _cli(cfg, *args: str, agent: str | None = None, stdin: str | None = None):
 def test_cli_room_round_trip(committed_conn, cfg):
     for agent in ("cli-owner", "cli-a", "cli-b"):
         ensure_agent(committed_conn, agent)
+    _authorize(committed_conn, "cli-owner")
     committed_conn.commit()
     name = f"cli-{uuid.uuid4().hex[:8]}"
     created = _cli(cfg, "room", "create", name, "--topic", "t",

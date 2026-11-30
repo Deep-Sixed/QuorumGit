@@ -58,6 +58,7 @@ REQUIRED_TABLES = (
     "operation_approval_policies",
     "operation_approval_roles",
     "rooms",
+    "room_creators",
     "room_participants",
     "room_messages",
     "room_deliveries",

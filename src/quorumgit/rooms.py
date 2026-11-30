@@ -106,7 +106,7 @@ def get_room(conn: Connection, name: str) -> dict:
 def _participants(conn: Connection, room_id: int) -> list[dict]:
     rows = conn.execute(
         """
-        SELECT p.id, p.seat, a.name, a.id, p.adapter_profile, p.adapter_options,
+        SELECT p.id, p.seat, a.name, a.id, p.adapter_profile,
                p.cursor_message_id, p.native_session
         FROM room_participants p JOIN agents a ON a.id = p.agent_id
         WHERE p.room_id = ? ORDER BY p.seat
@@ -120,9 +120,8 @@ def _participants(conn: Connection, room_id: int) -> list[dict]:
             "agent": r[2],
             "agent_id": r[3],
             "adapter_profile": r[4],
-            "adapter_options": json_loads(r[5], {}),
-            "cursor_message_id": r[6],
-            "native_session": r[7],
+            "cursor_message_id": r[5],
+            "native_session": r[6],
         }
         for r in rows
     ]
@@ -291,6 +290,55 @@ def _close(
     )
 
 
+def _operator_exists(conn: Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM agents WHERE role = 'operator' LIMIT 1"
+    ).fetchone() is not None
+
+
+def may_create_rooms(conn: Connection, agent: str) -> bool:
+    row = registry.get_agent(conn, agent)
+    if row["role"] == "operator" or not _operator_exists(conn):
+        return True
+    return conn.execute(
+        "SELECT 1 FROM room_creators WHERE agent_id = ?", (row["id"],)
+    ).fetchone() is not None
+
+
+def _require_room_creator(conn: Connection, agent_row: dict) -> None:
+    if not may_create_rooms(conn, agent_row["name"]):
+        raise RoomError(
+            f"{agent_row['name']} may not create rooms: an operator must "
+            "authorize it first (`quorumgit room allow-creator`)."
+        )
+
+
+def set_room_creator(
+    conn: Connection, agent: str, *, allowed: bool, actor: str | None
+) -> None:
+    """Authorize (or stop authorizing) a non-operator agent to create rooms."""
+    begin_immediate(conn)
+    target = registry.get_agent(conn, agent)
+    registry.require_operator(conn, actor, "Authorizing room creators")
+    actor_id = registry.get_agent(conn, actor)["id"] if actor else None
+    if allowed:
+        conn.execute(
+            "INSERT INTO room_creators (agent_id, granted_by_agent_id) VALUES (?, ?) "
+            "ON CONFLICT (agent_id) DO NOTHING",
+            (target["id"], actor_id),
+        )
+    else:
+        conn.execute("DELETE FROM room_creators WHERE agent_id = ?", (target["id"],))
+    audit.record(
+        conn,
+        "room.creator_allowed" if allowed else "room.creator_removed",
+        "agent",
+        target["id"],
+        agent=actor,
+        detail={"agent": agent},
+    )
+
+
 # ----------------------------------------------------------------- commands
 
 
@@ -308,6 +356,7 @@ def create_room(
     """Create a room. ``seats`` is [(agent, adapter_profile), ...] in turn order."""
     begin_immediate(conn)
     owner_row = registry.get_agent(conn, owner)
+    _require_room_creator(conn, owner_row)
     if not name.strip():
         raise RoomError("Room name must not be empty.")
     if not topic.strip():
