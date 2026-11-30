@@ -365,3 +365,25 @@ def test_cli_dispatch_once_and_alerts(env):
     acked = cli("room", "ack", alert_id, "--agent", OPERATOR)
     assert acked.returncode == 0, acked.stderr
     assert "no open alerts" in cli("room", "alerts").stdout
+
+
+def test_manual_seats_are_left_for_their_agent_and_the_room_continues(env):
+    cfg, conn, prompts = env
+    registry.add_agent(conn, "person")
+    _profile(cfg, prompts, "beta", "CONSENSUS")
+    registry.add_agent(conn, "beta")
+    rooms.create_room(conn, "r", "Mixed room", owner=OPERATOR,
+                      seats=[("person", rooms.MANUAL_PROFILE), ("beta", "beta")])
+    rooms.post(conn, "r", "Question", author=OPERATOR)
+    conn.commit()
+    # The dispatcher must not touch the manual seat's turn.
+    assert _drain(cfg) == []
+    view = _room_state(cfg)
+    assert view["room"]["status"] == "running"
+    assert (view["live_delivery"]["agent"], view["live_delivery"]["state"]) == ("person", "pending")
+    assert view["live_delivery"]["attempts"] == 0
+    # Once the manual seat answers, the dispatcher runs the next seat.
+    rooms.reply(conn, "r", "I think SQLite.\nSTATUS: CONSENSUS", agent="person")
+    conn.commit()
+    assert [(r.agent, r.outcome, r.detail) for r in _drain(cfg)] == [
+        ("beta", "completed", "consensus")]

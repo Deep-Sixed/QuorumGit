@@ -197,6 +197,8 @@ class Dispatcher:
         if live is None or live["state"] != "pending":
             return None
         seat = rooms.participant(self.conn, live["participant_id"])
+        if seat["adapter_profile"] == rooms.MANUAL_PROFILE:
+            return None  # a manual seat answers for itself; never the dispatcher's turn
         try:
             profile = adapters.load_profile(self.cfg, seat["adapter_profile"])
         except adapters.ProfileError as exc:

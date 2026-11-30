@@ -963,14 +963,21 @@ def claimed_deliveries(conn: Connection) -> list[dict]:
 
 
 def rooms_with_pending_turns(conn: Connection) -> list[str]:
-    """Running rooms whose live delivery is waiting to be claimed, oldest first."""
+    """Running rooms whose live delivery is waiting for the dispatcher, oldest first.
+
+    A turn for a manual seat is not the dispatcher's: it waits for that
+    agent's own reply (`room reply`, or later MCP).
+    """
     return [
         r[0]
         for r in conn.execute(
             """
             SELECT r.name FROM rooms r
             JOIN room_deliveries d ON d.room_id = r.id AND d.state = 'pending'
-            WHERE r.status = 'running' ORDER BY d.id
-            """
+            JOIN room_participants p ON p.id = d.participant_id
+            WHERE r.status = 'running' AND p.adapter_profile <> ?
+            ORDER BY d.id
+            """,
+            (MANUAL_PROFILE,),
         )
     ]
