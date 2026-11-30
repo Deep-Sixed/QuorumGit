@@ -57,6 +57,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -430,7 +431,13 @@ _CREATIONFLAGS = 0 if _POSIX else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP"
 
 def kill_group(proc: subprocess.Popen) -> None:
     """Terminate the process and every descendant, then reap it."""
-    if _POSIX:
+    # sys.platform (not os.name) so type checkers narrow per platform.
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True, check=False,
+        )
+    else:
         try:
             os.killpg(proc.pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -443,11 +450,6 @@ def kill_group(proc: subprocess.Popen) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    else:
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True, check=False,
-        )
     proc.wait()
 
 
