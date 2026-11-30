@@ -75,8 +75,10 @@ database, same transaction discipline: every state change takes
 rooms(id, name UNIQUE, topic, mode CHECK IN ('talk'),          -- 'work' later
       schedule CHECK IN ('round_robin'),                      -- more later
       owner_agent_id → agents, status CHECK IN ('open','running','closed'),
-      max_turns, deadline_at, outcome NULL, outcome_detail JSON,
-      created_at, closed_at)
+      max_turns, min_turns, max_attempts,
+      turns_reserved CHECK (turns_reserved <= max_turns),     -- reserved at claim
+      outcome NULL, outcome_detail JSON, created_at, closed_at)
+  -- closed ⇔ outcome set ⇔ closed_at set (CHECKs)
 
 room_participants(id, room_id → rooms, agent_id → agents, seat INTEGER,
                   adapter_profile TEXT, adapter_options JSON,
@@ -88,27 +90,38 @@ room_messages(id, room_id, turn INTEGER NULL, author_kind CHECK IN
               ('owner','participant','system'), participant_id NULL,
               body TEXT, status_token NULL, body_sha256, created_at)
   -- append-only: UPDATE/DELETE triggers abort, like audit_events
+  -- participant rows ⇔ turn and status set (CHECKs); one row per turn (UNIQUE)
 
 room_deliveries(id, room_id, participant_id, state CHECK IN
                 ('pending','claimed','completed','uncertain','failed','cancelled'),
                 fence INTEGER NOT NULL DEFAULT 0,
-                attempts INTEGER NOT NULL DEFAULT 0, max_attempts,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                delivered_through_message_id NULL,      -- delta captured at claim
                 lease_expires_at NULL, claimed_by TEXT NULL,   -- dispatcher instance id
-                worker_pid NULL, worker_pgid NULL,
+                worker_pgid NULL,
                 result_message_id NULL → room_messages, error TEXT NULL,
                 created_at, updated_at)
-  -- at most one non-terminal delivery per room (partial UNIQUE index)
-
-dispatcher_leases(name PRIMARY KEY, holder, expires_at)   -- single active dispatcher
+  -- at most one live (pending/claimed/uncertain) delivery per room (partial UNIQUE)
+  -- never deleted; terminal rows immutable; claiming must advance the fence
 ```
+
+`dispatcher_leases(name PRIMARY KEY, holder, expires_at)` — single active
+dispatcher — arrives with the dispatcher itself (milestone 3, its own
+migration), since nothing before it needs the table.
+
+A participant's cursor advances on success only to
+`delivered_through_message_id`, the highest message included in that turn's
+prompt, so a message that lands while the participant is running is delivered
+on its next turn rather than skipped.
 
 Notes:
 
 - `room_messages` is the transcript and is **append-only at the database
   level**, mirroring `audit_events_no_update` / `_no_delete`.
-- A trigger enforces the delivery state machine: only
-  `pending→claimed`, `claimed→completed|uncertain|failed|pending` (retry), and
-  `pending→cancelled` are allowed; terminal states are final.
+- A trigger enforces the delivery state machine: only `pending→claimed|cancelled`,
+  `claimed→completed|uncertain|failed|pending|cancelled` (pending = retry), and
+  `uncertain→pending|cancelled` (owner re-queue or room close) are allowed;
+  terminal states (`completed`, `failed`, `cancelled`) are final.
 - Every room event also writes an `audit_events` row (`room.created`,
   `room.turn`, `room.closed`, …) through `audit.record`, so the existing
   `quorumgit audit` view covers rooms with no new tooling.
@@ -129,7 +142,7 @@ loop:
   1. CLAIM   (one short transaction)
      BEGIN IMMEDIATE
      pick the oldest 'pending' delivery of a 'running' room
-     check room limits: turns_used < max_turns, now < deadline
+     check room limits: turns_reserved < max_turns (and the deadline, §6)
      state := 'claimed', fence := fence + 1, attempts := attempts + 1,
      lease_expires_at := now + adapter_timeout + grace
      render the prompt from the transcript (§7) and the participant cursor
@@ -167,7 +180,7 @@ Why these rules (all raised and agreed in the proof-of-concept discussion):
   world. The dispatcher records the worker's process group and terminates it
   (and confirms exit) before marking a delivery `uncertain` or re-queuing it,
   including during startup recovery.
-- **One dispatcher at a time** via `dispatcher_leases`. SQLite serializes
+- **One dispatcher at a time** via `dispatcher_leases` (milestone 3). SQLite serializes
   writers anyway; the lease prevents two dispatchers from both believing they
   own an expired claim.
 
@@ -189,7 +202,7 @@ Termination is checked in the finalize transaction, in this order:
 | Every participant's latest turn in the last full cycle is `CONSENSUS`, and `turns_used ≥ min_turns` | `consensus` |
 | `turns_used = max_turns` | `turn_limit` |
 | A participant's reply body hash equals its own previous reply | `stalled` |
-| `now ≥ deadline_at` | `turn_limit` (deadline) |
+| `now ≥ deadline_at` (column added with the dispatcher, milestone 3) | `turn_limit` (deadline) |
 | Delivery ends `failed` | `failed` |
 
 - The status token must be the **exact final non-blank line**; anything else is
@@ -356,8 +369,10 @@ identity and routing. QuorumGit does not listen on a network socket itself.
 
 ## 12. Milestones
 
-1. Migration `012_rooms.sql`, contract updates, `room create/post/show/list/close`
-   — no dispatcher yet; rooms can be driven by hand.
+1. Migration `012_rooms.sql`, contract updates, `room create/post/reply/show/
+   list/requeue/close`, and the claim/complete/fail turn primitives the
+   dispatcher will reuse — no dispatcher yet; turns are submitted by hand with
+   `room reply`.
 2. Generic CLI adapter and profile loader, fake-CLI test harness, and the two
    example profiles under `docs/`.
 3. `quorumgit dispatch` with claim/invoke/finalize, fencing, process-group
