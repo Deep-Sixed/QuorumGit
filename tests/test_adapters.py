@@ -1,0 +1,300 @@
+"""Generic CLI adapter: profile validation, invocation, parsing, cleanup.
+
+Every invocation runs tests/fake_agent.py through the current interpreter, so
+the suite never needs a real agent CLI, network access, or credentials.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from quorumgit import adapters
+from quorumgit.config import Config
+
+FAKE = str(Path(__file__).with_name("fake_agent.py"))
+
+JSON_RESULT = """
+[result]
+source = "stdout_json"
+path = "$.result"
+error_path = "$.is_error"
+
+[session]
+source = "stdout_json"
+path = "$.session_id"
+"""
+
+JSONL_RESULT = """
+[result]
+source = "stdout_jsonl"
+path = "$.text"
+match = { type = "turn.completed" }
+
+[session]
+source = "stdout_jsonl"
+path = "$.thread_id"
+match = { type = "thread.started" }
+"""
+
+OUTFILE_RESULT = """
+[result]
+source = "out_file"
+
+[session]
+source = "stdout_jsonl"
+path = "$.thread_id"
+match = { type = "thread.started" }
+"""
+
+
+def _toml_list(items: list[str]) -> str:
+    return "[" + ", ".join(f"'{i}'" for i in items) + "]"
+
+
+def _profile_text(mode: str, extraction: str = JSON_RESULT, *, timeout: int = 30,
+                  extra: str = "", out: bool = False) -> str:
+    base = [FAKE, "--mode", mode, "--workdir", "{workdir}"]
+    if out:
+        base += ["--out", "{out_file}"]
+    return (
+        f"executable = '{sys.executable}'\n"
+        f"new_session_args = {_toml_list(base)}\n"
+        f"resume_args = {_toml_list([*base, '--resume', '{session}'])}\n"
+        f"timeout_seconds = {timeout}\n"
+        f"{extra}\n{extraction}"
+    )
+
+
+@pytest.fixture()
+def cfg(tmp_path) -> Config:
+    cfg = Config(data_dir=tmp_path / "data", agent=None)
+    adapters.profiles_dir(cfg).mkdir(parents=True)
+    if os.name == "posix":
+        os.chmod(adapters.profiles_dir(cfg), 0o755)
+    return cfg
+
+
+def _install(cfg: Config, name: str, text: str) -> adapters.Profile:
+    path = adapters.profiles_dir(cfg) / f"{name}.toml"
+    path.write_text(text, encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(path, 0o644)
+    return adapters.load_profile(cfg, name)
+
+
+@pytest.fixture()
+def workdir(tmp_path) -> Path:
+    path = tmp_path / "room-workdir"
+    path.mkdir()
+    return path
+
+
+# ----------------------------------------------------------------- parsing
+
+
+def test_json_output_new_session_then_resume(cfg, workdir):
+    profile = _install(cfg, "fake-json", _profile_text("json"))
+    first = adapters.run(profile, "hello", workdir=workdir)
+    assert first.text.startswith("Received 5 chars (new session) in room-workdir.")
+    assert first.text.endswith("STATUS: CONTINUE")
+    assert first.native_session == "session-new-1"
+    second = adapters.run(profile, "again", workdir=workdir, session="s-42")
+    assert "resumed s-42" in second.text
+    assert second.native_session == "s-42"
+
+
+def test_jsonl_output_ignores_unknown_events_and_non_json_lines(cfg, workdir):
+    profile = _install(cfg, "fake-jsonl", _profile_text("jsonl", JSONL_RESULT))
+    result = adapters.run(profile, "x", workdir=workdir)
+    assert "draft that must be ignored" not in result.text
+    assert result.text.startswith("Received 1 chars")
+    assert result.native_session == "session-new-1"
+
+
+def test_out_file_reply_uses_an_absolute_normalized_path(cfg, workdir):
+    profile = _install(cfg, "fake-out", _profile_text("outfile", OUTFILE_RESULT, out=True))
+    result = adapters.run(profile, "abc", workdir=workdir / ".." / workdir.name)
+    assert result.text.startswith("Received 3 chars")
+    assert result.native_session == "session-new-1"
+
+
+def test_reported_error_is_a_failure(cfg, workdir):
+    profile = _install(cfg, "fake-error", _profile_text("error"))
+    with pytest.raises(adapters.InvocationFailed, match="quota exhausted"):
+        adapters.run(profile, "x", workdir=workdir)
+
+
+def test_missing_reply_is_a_failure(cfg, workdir):
+    profile = _install(cfg, "fake-noreply", _profile_text("noreply"))
+    with pytest.raises(adapters.InvocationFailed, match="no reply"):
+        adapters.run(profile, "x", workdir=workdir)
+
+
+def test_nonzero_exit_is_a_failure_with_stderr(cfg, workdir):
+    profile = _install(cfg, "fake-crash", _profile_text("crash"))
+    with pytest.raises(adapters.InvocationFailed, match="exited 3.*simulated crash"):
+        adapters.run(profile, "x", workdir=workdir)
+
+
+def test_lost_session_is_distinguished_from_failure(cfg, workdir):
+    profile = _install(cfg, "fake-lost", _profile_text(
+        "lost", extra='[session_lost]\nstderr_contains = ["no session found"]'))
+    with pytest.raises(adapters.SessionLost):
+        adapters.run(profile, "x", workdir=workdir, session="gone")
+    assert adapters.run(profile, "x", workdir=workdir).text  # new session still works
+
+
+# ---------------------------------------------------------------- env
+
+
+def test_env_unset_and_set_are_applied(cfg, workdir):
+    profile = _install(cfg, "fake-env", _profile_text("env", extra=(
+        "[env]\nunset = ['FAKE_SECRET']\nset = { FAKE_HOME = '/isolated/home' }")))
+    result = adapters.run(profile, "x", workdir=workdir,
+                          base_env={**os.environ, "FAKE_SECRET": "s", "FAKE_KEEP": "k"})
+    assert "FAKE_HOME" in result.text
+    assert "FAKE_KEEP" in result.text
+    assert "FAKE_SECRET" not in result.text
+
+
+# ------------------------------------------------------- timeout / cleanup
+
+
+def _alive(pid: int) -> bool:
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        # A reaped-late zombie still answers kill(0); it is not running.
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                return fh.read().split(")")[-1].split()[0] != "Z"
+        except OSError:
+            return True
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                         capture_output=True, text=True, check=False).stdout
+    return str(pid) in out
+
+
+def test_timeout_kills_the_whole_process_tree(cfg, workdir, tmp_path):
+    pidfile = tmp_path / "grandchild.pid"
+    text = _profile_text("spawn", timeout=2).replace(
+        "'--workdir', '{workdir}'", f"'--workdir', '{{workdir}}', '--pidfile', '{pidfile}'")
+    profile = _install(cfg, "fake-spawn", text)
+    started = []
+    with pytest.raises(adapters.AdapterTimeout):
+        adapters.run(profile, "x", workdir=workdir, on_start=started.append)
+    assert started and isinstance(started[0], int)
+    grandchild = int(pidfile.read_text())
+    deadline = time.monotonic() + 10
+    while _alive(grandchild) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _alive(grandchild), "a descendant of a timed-out run survived"
+
+
+def test_scratch_directory_is_removed(cfg, workdir, tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setenv("TEMP", str(tmp_path))
+    monkeypatch.setenv("TMP", str(tmp_path))
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    profile = _install(cfg, "fake-out2", _profile_text("outfile", OUTFILE_RESULT, out=True))
+    adapters.run(profile, "x", workdir=workdir)
+    assert not list(tmp_path.glob("quorumgit-adapter-*"))
+
+
+# ------------------------------------------------------ profile validation
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("new_session_args = []\ntimeout_seconds = 5\n" + JSON_RESULT, "absolute path"),
+        (f"executable = '{sys.executable}'\nnew_session_args = []\n" + JSON_RESULT,
+         "timeout_seconds is mandatory"),
+        (f"executable = '{sys.executable}'\nnew_session_args = []\n"
+         "timeout_seconds = 0\n" + JSON_RESULT, "timeout_seconds is mandatory"),
+        (f"executable = '{sys.executable}'\nnew_session_args = ['{{oops}}']\n"
+         "timeout_seconds = 5\n" + JSON_RESULT, "unknown placeholders"),
+        (f"executable = '{sys.executable}'\nnew_session_args = ['{{session}}']\n"
+         "timeout_seconds = 5\n" + JSON_RESULT, "unknown placeholders"),
+        (f"executable = '{sys.executable}'\nnew_session_args = []\n"
+         "resume_args = ['x']\ntimeout_seconds = 5\n" + JSON_RESULT,
+         "must include {session}"),
+        (f"executable = '{sys.executable}'\nnew_session_args = []\n"
+         "timeout_seconds = 5\n" + OUTFILE_RESULT, "needs {out_file}"),
+        (f"executable = '{sys.executable}'\nnew_session_args = []\n"
+         "timeout_seconds = 5\nshell = true\n" + JSON_RESULT, "unknown keys"),
+        ((f"executable = '{sys.executable}'\nnew_session_args = []\n"
+          "timeout_seconds = 5\n[result]\nsource = 'stdout_json'\npath = 'result'\n"),
+         "JSON path"),
+        (f"executable = '{sys.executable}'\nnew_session_args = []\n"
+         "timeout_seconds = 5\nprompt = 'argv'\n" + JSON_RESULT, "prompt must be"),
+    ],
+)
+def test_invalid_profiles_are_refused(text, message):
+    with pytest.raises(adapters.ProfileError, match=message):
+        adapters.parse_profile("bad", text)
+
+
+@pytest.mark.parametrize("name", ["../escape", "a/b", "", ".hidden", "x" * 80])
+def test_profile_names_cannot_escape_the_profiles_directory(cfg, name):
+    with pytest.raises(adapters.ProfileError, match="Invalid profile name"):
+        adapters.load_profile(cfg, name)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_profile_writable_by_others_is_refused(cfg):
+    path = adapters.profiles_dir(cfg) / "loose.toml"
+    path.write_text(_profile_text("json"), encoding="utf-8")
+    os.chmod(path, 0o666)
+    with pytest.raises(adapters.ProfileError, match="writable by other users"):
+        adapters.load_profile(cfg, "loose")
+    os.chmod(path, 0o644)
+    os.chmod(adapters.profiles_dir(cfg), 0o777)
+    with pytest.raises(adapters.ProfileError, match="writable by other users"):
+        adapters.load_profile(cfg, "loose")
+
+
+def test_check_reports_missing_executable_and_credential_like_env(cfg):
+    profile = adapters.parse_profile("p", (
+        "executable = '/nonexistent/agent-cli'\nnew_session_args = []\n"
+        "timeout_seconds = 5\n[env]\nset = { SERVICE_API_KEY = 'x' }\n" + JSON_RESULT))
+    problems = adapters.check(profile)
+    assert any("executable not found" in p for p in problems)
+    assert any("looks like a credential" in p for p in problems)
+
+
+def test_list_profiles(cfg):
+    _install(cfg, "b-profile", _profile_text("json"))
+    _install(cfg, "a-profile", _profile_text("json"))
+    assert adapters.list_profiles(cfg) == ["a-profile", "b-profile"]
+
+
+def test_resume_without_resume_args_is_refused(cfg, workdir):
+    profile = adapters.parse_profile("noresume", (
+        f"executable = '{sys.executable}'\n"
+        f"new_session_args = {_toml_list([FAKE, '--mode', 'json'])}\n"
+        "timeout_seconds = 5\n" + JSON_RESULT))
+    with pytest.raises(adapters.ProfileError, match="cannot resume"):
+        adapters.run(profile, "x", workdir=workdir, session="s")
+
+
+@pytest.mark.parametrize(
+    "path", sorted((Path(__file__).parent.parent / "docs" / "adapters").glob("*.toml")),
+    ids=lambda p: p.stem,
+)
+def test_documented_example_profiles_are_valid(path):
+    profile = adapters.parse_profile(path.stem, path.read_text(encoding="utf-8"))
+    assert profile.resume_args is not None
+    assert profile.session_lost_markers
+    assert profile.env_unset, "examples must drop provider API keys"

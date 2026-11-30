@@ -1,0 +1,46 @@
+# Example adapter profile: Claude Code CLI, talk mode (read-only discussion).
+#
+# Install as $QUORUMGIT_DATA_DIR/adapters/claude-code.toml (chmod 644, owned by
+# the user running quorumgit) and set `executable` to the output of
+# `command -v claude`. Validated against Claude Code 2.1.332 on 2026-11-30.
+#
+# Authentication is the CLI's own login (a Claude subscription): no API key.
+# For unattended use, check whether the login refreshes on its own; if not,
+# supply a long-lived token to the dispatcher's environment as
+# CLAUDE_CODE_OAUTH_TOKEN. Never put a credential in this file.
+
+executable = "/usr/local/bin/claude"
+timeout_seconds = 600
+
+# -p                       non-interactive: prompt on stdin, reply on stdout
+# --output-format json     one JSON object with `result` and `session_id`
+# --permission-mode plan   read and propose only
+# --tools ""               no built-in tools at all
+# --strict-mcp-config      no MCP servers from user or project configuration
+# --setting-sources ""     no user/project/local settings or instruction files
+#                          (verified: without it, ~/.claude/CLAUDE.md is loaded)
+new_session_args = [
+    "-p", "--output-format", "json", "--permission-mode", "plan",
+    "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+]
+resume_args = [
+    "-p", "--output-format", "json", "--permission-mode", "plan",
+    "--tools", "", "--strict-mcp-config", "--setting-sources", "",
+    "--resume", "{session}",
+]
+
+[env]
+# Removed so the subscription login is used even if a key is in the environment.
+unset = ["ANTHROPIC_API_KEY"]
+
+[result]
+source = "stdout_json"
+path = "$.result"
+error_path = "$.is_error"
+
+[session]
+source = "stdout_json"
+path = "$.session_id"
+
+[session_lost]
+stderr_contains = ["No conversation found with session ID"]
