@@ -298,7 +298,8 @@ def test_resume_without_resume_args_is_refused(cfg, workdir):
 def test_documented_example_profiles_are_valid(path):
     # The examples' executables are POSIX placeholders the operator replaces
     # (not absolute on Windows); everything else must parse as written.
-    text = re.sub(r"(?m)^executable = .*$", f"executable = '{sys.executable}'",
+    replacement = f"executable = '{sys.executable}'"
+    text = re.sub(r"(?m)^executable = .*$", lambda _: replacement,  # literal: no escapes
                   path.read_text(encoding="utf-8"))
     profile = adapters.parse_profile(path.stem, text)
     assert profile.resume_args is not None
