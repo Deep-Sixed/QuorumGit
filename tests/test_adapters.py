@@ -298,7 +298,8 @@ def test_resume_without_resume_args_is_refused(cfg, workdir):
 def test_documented_example_profiles_are_valid(path):
     # The examples' executables are POSIX placeholders the operator replaces
     # (not absolute on Windows); everything else must parse as written.
-    text = re.sub(r"(?m)^executable = .*$", f"executable = '{sys.executable}'",
+    replacement = f"executable = '{sys.executable}'"
+    text = re.sub(r"(?m)^executable = .*$", lambda _: replacement,  # literal: no escapes
                   path.read_text(encoding="utf-8"))
     profile = adapters.parse_profile(path.stem, text)
     assert profile.resume_args is not None
@@ -352,3 +353,28 @@ def test_probe_runs_the_profile_once_in_its_own_workdir(cfg, tmp_path):
                          check=False)
     assert cli.returncode == 0, cli.stderr
     assert "replied in" in cli.stdout and "session reported" in cli.stdout
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_kill_process_group_tolerates_eperm_for_a_zombie_group(monkeypatch):
+    """macOS answers EPERM for a group of unreaped zombies; that means gone."""
+    import signal
+    calls = []
+
+    def fake_killpg(pgid, sig):
+        calls.append(sig)
+        if sig == 0:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    assert adapters.kill_process_group(12345) is True
+    assert calls == [signal.SIGTERM, 0]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_kill_process_group_reports_a_group_it_may_not_signal(monkeypatch):
+    def fake_killpg(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    assert adapters.kill_process_group(12345) is False
