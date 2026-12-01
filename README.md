@@ -368,7 +368,7 @@ Identity comes from the token, never from a tool argument: an operator issues on
 | `room_create` | operators, and agents an operator authorized with `room allow-creator` |
 | `room_close`, `room_pause`, `room_resume` | operators only |
 
-The same tools are served over **Streamable HTTP** with `quorumgit mcp serve --http 127.0.0.1:<port>`, for MCP clients that connect over a network, such as a gateway. That listener binds to loopback only, takes each request's identity from its own `Authorization: Bearer` token (so one listener serves many agents), checks `Host` and `Origin` against DNS rebinding, and limits request size. Remote clients reach it through a TLS-terminating proxy; setup, the systemd unit and the exact checks are in [docs/deploy/mcp-http.md](docs/deploy/mcp-http.md).
+The same tools are served over **Streamable HTTP** with `quorumgit mcp serve --http 127.0.0.1:<port>`, for MCP clients that connect over a network, such as a gateway. That listener binds to loopback only, takes each request's identity from its own `Authorization: Bearer` token (so one listener serves many agents), checks `Host` and `Origin` against DNS rebinding, and limits request size. Remote clients reach it through a TLS-terminating proxy; setup, the systemd unit and the exact checks are in [docs/deploy/mcp-http.md](docs/deploy/mcp-http.md). Connecting it to an OmniLink ACP gateway, one upstream per agent through a tunnel, is in [docs/deploy/omnilink.md](docs/deploy/omnilink.md).
 
 Over MCP, authorization is strict: the CLI's bootstrap mode never applies, a room the caller may not see is reported exactly like a missing one, and every call — refused or not — is audited as `mcp.call`. Nothing reachable through MCP issues tokens, changes roles, authorizes room creators, or touches approvals, so an agent cannot raise its own permissions through it. Governance commands are not exposed over MCP.
 
@@ -461,6 +461,7 @@ Repairs use ordinary non-forced `git worktree remove`, so dirty worktrees are re
 | `QUORUMGIT_DATA_DIR` | State root: `quorumgit.db` and managed worktrees | `~/.quorumgit` |
 | `QUORUMGIT_AGENT` | Agent identity for CLI commands and governed pushes | unset |
 | `QUORUMGIT_MCP_TOKEN` | The token `quorumgit mcp serve` acts with; set by the MCP client's configuration, never on the command line | unset |
+| `QUORUMGIT_MCP_ALLOW_HOSTS` | Extra `Host` names (comma-separated) `mcp serve --http` accepts, such as a proxy's or tunnel's public name; keeps that name out of unit files | unset |
 
 There is deliberately no external-database option and no connection-string configuration: QuorumGit owns one local database file and fails loudly when it is missing or fails its contract check.
 

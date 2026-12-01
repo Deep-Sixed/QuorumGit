@@ -260,10 +260,16 @@ needed). Security:
 3. **Governance tools** (claims, checkpoints, approvals, votes, handoffs): a
    separate milestone, after room communication is operational. They are not
    exposed by milestones 5a–5c.
-4. **Deferred to 5c:** the route from the gateway to the agent host (§6), and
-   whether to keep one OmniLink upstream per agent token or add generic
-   per-principal upstream credentials to OmniLink.
-5. **Standing:** QuorumGit stays public, provider-neutral and on native SQLite 3
+4. **Route (decided for 5c):** option B, the agent host publishes the
+   listener through a tunnel. The public endpoint is protected by the per-agent
+   token, and optionally by an edge policy limited to the gateway's address.
+   Setup: [docs/deploy/omnilink.md](../deploy/omnilink.md).
+5. **Identity (decided for 5c):** one OmniLink upstream per QuorumGit agent
+   token, with no OmniLink code change. Generic per-principal upstream
+   credentials (OmniLink knows the calling principal at call time, so this is
+   a contained change modelled on its ContextBridge delegation path) remain a
+   later OmniLink enhancement.
+6. **Standing:** QuorumGit stays public, provider-neutral and on native SQLite 3
    only. Real hostnames, network addresses, credentials and deployment
    topology belong in private operator configuration, never in this
    repository.
