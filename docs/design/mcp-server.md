@@ -1,7 +1,9 @@
 # Design: the QuorumGit MCP server and OmniLink ACP integration (milestone 5)
 
-Status: **accepted** (owner decisions in §10). Milestones 5a (stdio) and 5b
-(Streamable HTTP, [docs/deploy/mcp-http.md](../deploy/mcp-http.md)) are implemented.
+Status: **accepted** (owner decisions in §10). Milestones 5a (stdio), 5b
+(Streamable HTTP, [docs/deploy/mcp-http.md](../deploy/mcp-http.md)) and the
+repository side of 5c (OmniLink through a tunnel,
+[docs/deploy/omnilink.md](../deploy/omnilink.md)) are implemented.
 Builds on: [conversation-rooms.md](conversation-rooms.md) (rooms, adapters,
 dispatcher; PRs #38–#42).
 
@@ -61,7 +63,7 @@ When the gateway cannot reach the agent host, a route must be added (§6, §10).
 ChatGPT ─┐                      OmniLink ACP (gateway host)
 Claude  ─┼─ OAuth, principal ─▶ grants per principal per tool
 CLIs    ─┘                      upstream qg-<agent>: https + that agent's token
-                                         │  (private network, TLS)
+                                         │  (HTTPS through a tunnel, §10.4)
                                          ▼
             agent host: quorumgit mcp serve --http 127.0.0.1:8765  (behind TLS)
                         token → one QuorumGit agent → room tools
@@ -180,8 +182,8 @@ versions negotiated from an explicit supported list.
 over `POST`, `application/json` responses (no server-initiated streams are
 needed). Security:
 
-- **Bound to loopback by default.** QuorumGit itself never listens on a public
-  or LAN address.
+- **Bound to loopback only.** `--http` refuses any non-loopback address;
+  QuorumGit itself never listens on a public or LAN address.
 - **Bearer token on every request** (`Authorization: Bearer <token>`);
   missing/unknown/revoked → `401`. Tokens are compared by hash.
 - **Origin and Host validation** (the MCP specification's DNS-rebinding
@@ -193,9 +195,12 @@ needed). Security:
 
   | Option | How | Exposure | Change needed |
   |---|---|---|---|
-  | **A. Shared private network (recommended)** | Put both hosts on one private overlay network (for example a WireGuard-based mesh); a TLS-terminating proxy on the agent host forwards to the loopback listener; the OmniLink upstream URL is the agent host's private HTTPS name, its address approved in `allow_private` | Private: only network members can connect; nothing new is public | The overlay network on the gateway host (an operator infrastructure change); optionally an ACL allowing only gateway → agent host on that port |
-  | B. Publish the listener through a tunnel | A tunnel client on the agent host publishes a hostname for the listener; OmniLink connects to that public HTTPS name | Public endpoint, protected by the bearer token (and optionally the tunnel provider's access policy) | Tunnel client, a DNS route, an access policy |
+  | A. Shared private network | Put both hosts on one private overlay network (for example a WireGuard-based mesh); a TLS-terminating proxy on the agent host forwards to the loopback listener; the OmniLink upstream URL is the agent host's private HTTPS name, its address approved in `allow_private` | Private: only network members can connect; nothing new is public | The overlay network on the gateway host (an operator infrastructure change); optionally an ACL allowing only gateway → agent host on that port |
+  | **B. Publish the listener through a tunnel (chosen, §10.4)** | A tunnel client on the agent host publishes a hostname for the listener; OmniLink connects to that public HTTPS name | Public name, restricted at the edge to the gateway's address (required, §10.4), with the bearer token checked behind it | Tunnel client, a DNS route, an access policy |
   | C. Outbound connector | The agent host dials out to the gateway and carries MCP requests back | Private, no inbound route | New connector code on both sides — the most work; ContextBridge itself is not reused as a tunnel |
+
+  Option A was the initial recommendation; the owner chose B for 5c, with an
+  edge rule admitting only the gateway's address made **required** (§10.4).
 
   QuorumGit cannot run beside OmniLink on the gateway host instead: its SQLite
   store and the dispatcher must live where the agents' CLI logins are.

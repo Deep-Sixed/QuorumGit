@@ -61,6 +61,9 @@ principal, and QuorumGit's own check of the token and the agent's role.
    mkdir -p ~/.config/quorumgit
    echo 'QUORUMGIT_MCP_ALLOW_HOSTS=rooms.example.internal' > ~/.config/quorumgit/mcp.env
    chmod 600 ~/.config/quorumgit/mcp.env
+   mkdir -p ~/.config/systemd/user
+   cp docs/deploy/quorumgit-mcp.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
    systemctl --user enable --now quorumgit-mcp
    ```
 
