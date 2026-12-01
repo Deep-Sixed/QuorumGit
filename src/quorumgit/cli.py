@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 
 from . import (
@@ -721,6 +722,22 @@ def cmd_adapter_list(args, cfg) -> int:
     return 0
 
 
+def cmd_adapter_probe(args, cfg) -> int:
+    """Invoke a profile once with a trivial prompt: is the agent logged in?"""
+    profile = adapters.load_profile(cfg, args.name)
+    problems = adapters.check(profile)
+    if problems:
+        for problem in problems:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        return 1
+    result = adapters.probe(profile, cfg.data_dir / "rooms" / "_probe")
+    answered = result.text.strip().strip(".").upper() == "OK"
+    print(f"profile {profile.name}: replied in {result.seconds}s; "
+          f"session {'reported' if result.native_session else 'not reported'}; "
+          + ("answer OK" if answered else f"unexpected answer {result.text.strip()[:80]!r}"))
+    return 0
+
+
 def cmd_adapter_check(args, cfg) -> int:
     """Validate an installed profile and show what it would run. Never runs it."""
     profile = adapters.load_profile(cfg, args.name)
@@ -883,20 +900,68 @@ def cmd_room_ack(args, cfg) -> int:
     return 0
 
 
+def _when(epoch: int, now: int) -> str:
+    delta = epoch - now
+    return f"in {delta}s" if delta >= 0 else f"{-delta}s ago"
+
+
 def cmd_dispatch(args, cfg) -> int:
+    if args.status:
+        with store.session(cfg) as conn:
+            info = dispatcher.status(conn)
+        lease = info["lease"]
+        if lease is None:
+            print("dispatcher: not running (no lease)")
+        elif lease["live"]:
+            print(f"dispatcher: running as {lease['holder']} "
+                  f"(lease expires {_when(lease['expires_at'], info['now'])})")
+        else:
+            print(f"dispatcher: NOT running — last holder {lease['holder']}, "
+                  f"lease expired {_when(lease['expires_at'], info['now'])} "
+                  "(its claimed turns are recovered on next start)")
+        rooms_waiting = info["waiting_rooms"]
+        print(f"rooms waiting for a turn: {len(rooms_waiting)}"
+              + (f" ({', '.join(rooms_waiting)})" if rooms_waiting else ""))
+        print(f"open alerts: {info['open_alerts']}"
+              + (" — see `quorumgit room alerts`" if info["open_alerts"] else ""))
+        return 0
+
     def log(message: str) -> None:
         print(f"[dispatch] {message}", flush=True)
 
     worker = dispatcher.Dispatcher(cfg, log=log)
+    stopping = {"requested": False}
+
+    def request_stop(signum, frame) -> None:
+        # First signal: finish the turn in progress, then exit cleanly.
+        # Second signal: interrupt now (the agent is killed, its turn is
+        # marked uncertain).
+        if stopping["requested"]:
+            raise KeyboardInterrupt
+        stopping["requested"] = True
+        log("stop requested; finishing the current turn (signal again to interrupt)")
+
+    previous = {}
+    for name in ("SIGTERM", "SIGINT"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            try:
+                previous[signum] = signal.signal(signum, request_stop)
+            except ValueError:  # not the main thread
+                pass
     log(f"holder {worker.holder}; "
         + ("draining pending turns" if args.once else "polling; Ctrl-C to stop"))
     try:
         results = worker.run(once=args.once, room_name=args.room,
-                             poll_seconds=args.poll_seconds)
+                             poll_seconds=args.poll_seconds,
+                             should_stop=lambda: stopping["requested"])
     except KeyboardInterrupt:
-        log("stopped")
-        return 0
-    log(f"{len(results)} turn(s) handled")
+        log("interrupted")
+        return 130
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    log(f"{len(results)} turn(s) handled" + ("; stopped" if stopping["requested"] else ""))
     return 0
 
 
@@ -1000,6 +1065,8 @@ def build_parser() -> argparse.ArgumentParser:
     adapter = sub.add_parser("adapter").add_subparsers(dest="sub", required=True)
     add("list", cmd_adapter_list, parent=adapter)
     add("check", cmd_adapter_check,
+        lambda sp: sp.add_argument("name"), parent=adapter)
+    add("probe", cmd_adapter_probe,
         lambda sp: sp.add_argument("name"), parent=adapter)
 
     task = sub.add_parser("task").add_subparsers(dest="sub", required=True)
@@ -1137,6 +1204,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--room", help="only drive this room"),
         sp.add_argument("--poll-seconds", type=float,
                         default=dispatcher.DEFAULT_POLL_SECONDS),
+        sp.add_argument("--status", action="store_true",
+                        help="report the lease, waiting rooms and open alerts; "
+                             "runs nothing"),
     ))
 
     room = sub.add_parser("room").add_subparsers(dest="sub", required=True)

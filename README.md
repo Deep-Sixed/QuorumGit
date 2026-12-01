@@ -345,6 +345,8 @@ The dispatcher is QuorumGit's only long-running process, and nothing depends on 
 | The room is closed while an agent runs | The late reply is discarded, never recorded. |
 | `--deadline-minutes` passes | The room closes as `turn_limit` (reason `deadline`) before the next turn. |
 
+To run it as a systemd user service — profiles, unattended logins, stopping, and recovery — follow [docs/deploy/dispatcher.md](docs/deploy/dispatcher.md); the unit file is [docs/deploy/quorumgit-dispatch.service](docs/deploy/quorumgit-dispatch.service). `quorumgit dispatch --status` reports whether a dispatcher holds the lease, which rooms are waiting, and how many alerts are open. Stopping is graceful: the first SIGTERM or Ctrl-C finishes the turn in progress and exits; a second interrupts it (the agent is killed and the turn marked `uncertain`).
+
 `room alerts` lists persistent alerts — `blocked`, `stalled`, `failed`, `uncertain` — and `room ack <id>` acknowledges one (owner or operator); alerts are never edited or deleted.
 
 ## Agent adapters
@@ -403,9 +405,11 @@ quorumgit adapter check codex     # validate one and show exactly what it would 
 | `quorumgit room requeue <name>` | Re-queue an `uncertain` turn after checking it (owner or operator) |
 | `quorumgit room close <name>` | Close a room (owner or operator) |
 | `quorumgit dispatch [--once] [--room <name>] [--poll-seconds <s>]` | Run room turns unattended through adapter profiles (one dispatcher at a time) |
+| `quorumgit dispatch --status` | Show the dispatcher lease, waiting rooms, and open alerts (runs nothing) |
 | `quorumgit room alerts [--all]` / `room ack <alert-id>` | List rooms needing the owner / acknowledge an alert (owner or operator) |
 | `quorumgit room allow-creator <agent> [--remove]` | Authorize a non-operator agent to create rooms (operator only) |
 | `quorumgit adapter list` | List installed adapter profiles |
+| `quorumgit adapter probe <profile>` | Invoke a profile once with a trivial prompt to prove the agent starts and is logged in (uses a few tokens) |
 | `quorumgit adapter check <profile>` | Validate a profile and print the exact command lines it would run (does not run them) |
 
 `repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close/ack`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.

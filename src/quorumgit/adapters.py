@@ -507,7 +507,9 @@ def run(
     """Invoke the profile's program once and return its authoritative reply.
 
     ``on_start`` receives the child's process-group id as soon as it exists,
-    so a caller can record it before waiting (and kill it after a crash).
+    so a caller can record it before waiting (and kill it after a crash). If
+    this call is interrupted for any reason, the whole process group is
+    killed before the interruption propagates.
     """
     workdir = Path(os.path.abspath(workdir))
     scratch = Path(tempfile.mkdtemp(prefix="quorumgit-adapter-"))
@@ -528,9 +530,9 @@ def run(
             )
         except OSError as exc:
             raise InvocationFailed(f"{profile.name}: cannot start {argv[0]}: {exc}") from exc
-        if on_start is not None:
-            on_start(proc.pid)
         try:
+            if on_start is not None:
+                on_start(proc.pid)
             out, err = proc.communicate(prompt.encode("utf-8"),
                                         timeout=profile.timeout_seconds)
         except subprocess.TimeoutExpired:
@@ -539,6 +541,12 @@ def run(
                 f"{profile.name} exceeded {profile.timeout_seconds}s; "
                 f"process group {proc.pid} killed."
             ) from None
+        except BaseException:
+            # Interrupted (Ctrl-C, a stop signal, an error in on_start): the
+            # agent runs in its own process group, so it would otherwise keep
+            # running orphaned. Stop it before letting the interruption through.
+            kill_group(proc)
+            raise
         stdout = out.decode("utf-8", errors="replace")
         stderr = err.decode("utf-8", errors="replace")
         if proc.returncode != 0:
@@ -562,6 +570,20 @@ def run(
         shutil.rmtree(scratch, ignore_errors=True)
 
 
+PROBE_PROMPT = "Reply with exactly the word OK and nothing else."
+
+
+def probe(profile: Profile, workdir: Path,
+          base_env: Mapping[str, str] | None = None) -> AdapterResult:
+    """Run one trivial prompt to prove the program starts and is logged in.
+
+    This does invoke the agent (and so uses a little of its account's
+    allowance); it is the unattended-login health check.
+    """
+    workdir.mkdir(parents=True, exist_ok=True)
+    return run(profile, PROBE_PROMPT, workdir=workdir, base_env=base_env)
+
+
 def check(profile: Profile) -> list[str]:
     """Static problems with an installed profile (never runs the program)."""
     problems = []
@@ -580,8 +602,23 @@ def check(profile: Profile) -> list[str]:
 
 
 __all__ = [
-    "AdapterError", "AdapterResult", "AdapterTimeout", "InvocationFailed",
-    "Profile", "ProfileError", "SessionLost", "build_argv", "build_env", "check",
-    "kill_group", "list_profiles", "load_profile", "parse_output", "parse_profile",
-    "profiles_dir", "run",
+    "AdapterError",
+    "AdapterResult",
+    "AdapterTimeout",
+    "InvocationFailed",
+    "Profile",
+    "ProfileError",
+    "SessionLost",
+    "build_argv",
+    "build_env",
+    "check",
+    "kill_group",
+    "kill_process_group",
+    "list_profiles",
+    "load_profile",
+    "parse_output",
+    "parse_profile",
+    "probe",
+    "profiles_dir",
+    "run",
 ]
