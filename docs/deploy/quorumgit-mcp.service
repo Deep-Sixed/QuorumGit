@@ -10,9 +10,11 @@ Documentation=https://github.com/Deep-Sixed/QuorumGit/blob/main/docs/deploy/mcp-
 [Service]
 Type=simple
 # Loopback only: QuorumGit refuses any other address. Remote clients reach it
-# through a TLS-terminating proxy that forwards to this port. If that proxy
-# forwards a different Host header, allow it with --allow-host <name>.
+# through a TLS-terminating proxy or tunnel that forwards to this port.
 ExecStart=%h/.local/bin/quorumgit mcp serve --http 127.0.0.1:8765
+# The proxy's or tunnel's public host name, kept out of this file:
+#   QUORUMGIT_MCP_ALLOW_HOSTS=<name>[,<name>...]   (chmod 600)
+EnvironmentFile=-%h/.config/quorumgit/mcp.env
 
 Environment=QUORUMGIT_DATA_DIR=%h/.quorumgit
 Environment=PATH=/usr/local/bin:/usr/bin:/bin

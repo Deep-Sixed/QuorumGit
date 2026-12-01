@@ -71,8 +71,13 @@ as `mcp.call`.
    quorumgit mcp serve --http 127.0.0.1:8765 --allow-host agent-host.example.internal
    ```
 
+   With the systemd unit, put the name in a private environment file instead
+   of the command line: `QUORUMGIT_MCP_ALLOW_HOSTS=<name>[,<name>...]` in
+   `~/.config/quorumgit/mcp.env` (mode `0600`).
+
    The route from the client to that proxy (a private network, a tunnel, or an
-   outbound connector) is the operator's choice; see §6 of the design.
+   outbound connector) is the operator's choice; see §6 of the design. The
+   OmniLink setup through a tunnel is in [omnilink.md](omnilink.md).
 
 4. **Register the client.** For a gateway, register one upstream per agent,
    each with that agent's token as its credential, and grant each gateway

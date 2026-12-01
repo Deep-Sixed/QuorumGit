@@ -989,7 +989,9 @@ def cmd_room_resume(args, cfg) -> int:
 
 def cmd_mcp_serve(args, cfg) -> int:
     if args.http:
-        return mcp_http.serve_http(cfg, args.http, allowed_hosts=args.allow_host,
+        hosts = [*args.allow_host,
+                 *mcp_http.hosts_from_env(os.environ.get(mcp_http.ALLOW_HOST_ENV))]
+        return mcp_http.serve_http(cfg, args.http, allowed_hosts=hosts,
                                    allowed_origins=args.allow_origin)
     if args.allow_host or args.allow_origin:
         raise SystemExit("--allow-host and --allow-origin apply only with --http.")

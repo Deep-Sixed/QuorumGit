@@ -39,6 +39,9 @@ from .config import Config
 from .registry import RegistryError
 
 ENDPOINT = "/mcp"
+# Extra Host names (comma-separated), for a unit file that keeps the proxy's
+# real host name in a private environment file rather than on its command line.
+ALLOW_HOST_ENV = "QUORUMGIT_MCP_ALLOW_HOSTS"
 MAX_BODY_BYTES = 64 * 1024
 REQUEST_TIMEOUT_SECONDS = 30
 _SECURITY_HEADERS = {
@@ -87,6 +90,11 @@ def _host_names(host: str, port: int, extra: Iterable[str]) -> set[str]:
             raise HttpConfigError(f"Invalid --allow-host value {item!r}.")
         names.add(item)
     return {n.lower() for n in names}
+
+
+def hosts_from_env(value: str | None) -> list[str]:
+    """``QUORUMGIT_MCP_ALLOW_HOSTS``: comma-separated names, blanks ignored."""
+    return [item.strip() for item in (value or "").split(",") if item.strip()]
 
 
 def _origins(extra: Iterable[str]) -> set[str]:

@@ -382,3 +382,38 @@ def test_cli_serves_http_and_stops_cleanly_on_sigterm(env):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_allowed_hosts_from_the_environment_are_parsed():
+    assert mcp_http.hosts_from_env(None) == []
+    assert mcp_http.hosts_from_env(" , ") == []
+    assert mcp_http.hosts_from_env("a.example.internal, b.example.internal:8443") == [
+        "a.example.internal", "b.example.internal:8443"]
+
+
+def test_cli_accepts_a_proxy_host_named_in_the_environment(env):
+    """The unit file keeps the proxy's host name in a private environment file."""
+    cfg, conn = env
+    token = _token(conn, "alpha")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "quorumgit", "mcp", "serve", "--http", "127.0.0.1:0"],
+        stderr=subprocess.PIPE, text=True,
+        env={**_cli_env(cfg), mcp_http.ALLOW_HOST_ENV: "rooms.example.internal"})
+    try:
+        assert proc.stderr is not None
+        match = re.search(r"http://127\.0\.0\.1:(\d+)/mcp", proc.stderr.readline())
+        assert match
+        port = int(match.group(1))
+        ping = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+        statuses = []
+        for host in ("rooms.example.internal", "other.example.internal"):
+            client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            client.request("POST", "/mcp", body=ping, headers={
+                "Host": host, "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json"})
+            statuses.append(client.getresponse().status)
+            client.close()
+        assert statuses == [200, 421]
+    finally:
+        proc.terminate()
+        proc.wait(timeout=15)
