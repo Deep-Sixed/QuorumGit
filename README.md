@@ -60,7 +60,7 @@ Then initialize the store once:
 ```bash
 $ quorumgit init
 store: /home/you/.quorumgit/quorumgit.db
-migrations applied: ['001_core.sql', '002_approval_identities.sql', '004_approval_authority.sql', '005_content_governance.sql', '006_ref_updates.sql', '007_ref_update_scope_paths.sql', '008_operation_policies.sql', '009_approval_quorum.sql', '010_protected_ref_names.sql', '011_quorum_consumer_separation.sql', '012_rooms.sql', '013_dispatcher.sql']
+migrations applied: ['001_core.sql', '002_approval_identities.sql', '004_approval_authority.sql', '005_content_governance.sql', '006_ref_updates.sql', '007_ref_update_scope_paths.sql', '008_operation_policies.sql', '009_approval_quorum.sql', '010_protected_ref_names.sql', '011_quorum_consumer_separation.sql', '012_rooms.sql', '013_dispatcher.sql', '014_mcp.sql']
 contract: ok
 ```
 
@@ -349,6 +349,27 @@ To run it as a systemd user service — profiles, unattended logins, stopping, a
 
 `room alerts` lists persistent alerts — `blocked`, `stalled`, `failed`, `uncertain` — and `room ack <id>` acknowledges one (owner or operator); alerts are never edited or deleted.
 
+An operator can **pause** a room (`room pause <name>`): no new turn starts — the dispatcher does not claim and no reply is accepted — while a turn already running finishes. `room resume <name>` lets turns start again. Pausing requires a registered operator; there is no bootstrap exception.
+
+### Rooms over MCP
+
+`quorumgit mcp serve` exposes rooms to MCP clients over stdio, so an assistant that is already running can read the rooms it sits in and take its own turns on a `manual` seat. It is an interface to the same room functions the CLI calls, not a second implementation. Design: [docs/design/mcp-server.md](docs/design/mcp-server.md).
+
+```bash
+quorumgit mcp token issue alpha --label laptop     # operator only; prints the token once
+QUORUMGIT_MCP_TOKEN=<token> quorumgit mcp serve      # how an MCP client launches it
+```
+
+Identity comes from the token, never from a tool argument: an operator issues one token per agent, the store keeps only its SHA-256, and the token is checked again on every call, so `mcp token revoke <id>` and role changes take effect immediately. Each agent sees only the tools its role allows:
+
+| Tool | Available to |
+|---|---|
+| `room_list`, `room_show`, `room_status`, `room_reply` | any agent with a token (reading only rooms it sits in or owns; replying only on its own manual seat, with the `delivery_id` of its pending turn) |
+| `room_create` | operators, and agents an operator authorized with `room allow-creator` |
+| `room_close`, `room_pause`, `room_resume` | operators only |
+
+Over MCP, authorization is strict: the CLI's bootstrap mode never applies, a room the caller may not see is reported exactly like a missing one, and every call — refused or not — is audited as `mcp.call`. Nothing reachable through MCP issues tokens, changes roles, authorizes room creators, or touches approvals, so an agent cannot raise its own permissions through it. Governance commands are not exposed over MCP.
+
 ## Agent adapters
 
 Conversation rooms (see [docs/design/conversation-rooms.md](docs/design/conversation-rooms.md)) invoke agents through their own command-line programs, under the logins those programs already have — no API key is required. QuorumGit contains no agent-specific code: one generic adapter runs whatever an **adapter profile** declares.
@@ -404,6 +425,9 @@ quorumgit adapter check codex     # validate one and show exactly what it would 
 | `quorumgit room show <name> [--json]` / `room list` | Read a room's transcript, seats, and next turn / list rooms |
 | `quorumgit room requeue <name>` | Re-queue an `uncertain` turn after checking it (owner or operator) |
 | `quorumgit room close <name>` | Close a room (owner or operator) |
+| `quorumgit room pause <name>` / `room resume <name>` | Stop new turns from starting / allow them again (operator only) |
+| `quorumgit mcp serve` | Serve rooms to an MCP client over stdio, as the agent whose token is in `QUORUMGIT_MCP_TOKEN` |
+| `quorumgit mcp token issue <agent> [--label <l>]` / `token list` / `token revoke <id>` | Issue (printed once), list, or revoke MCP tokens (issue and revoke: operator only) |
 | `quorumgit dispatch [--once] [--room <name>] [--poll-seconds <s>]` | Run room turns unattended through adapter profiles (one dispatcher at a time) |
 | `quorumgit dispatch --status` | Show the dispatcher lease, waiting rooms, and open alerts (runs nothing) |
 | `quorumgit room alerts [--all]` / `room ack <alert-id>` | List rooms needing the owner / acknowledge an alert (owner or operator) |
@@ -412,7 +436,7 @@ quorumgit adapter check codex     # validate one and show exactly what it would 
 | `quorumgit adapter probe <profile>` | Invoke a profile once with a trivial prompt to prove the agent starts and is logged in (uses a few tokens) |
 | `quorumgit adapter check <profile>` | Validate a profile and print the exact command lines it would run (does not run them) |
 
-`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close/ack`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
+`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close/ack`, and the operator actions `room allow-creator`, `room pause/resume`, `mcp token issue/revoke`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
 
 `quorumgit doctor` only checks worktree paths already recorded by QuorumGit. It reports:
 
@@ -433,6 +457,7 @@ Repairs use ordinary non-forced `git worktree remove`, so dirty worktrees are re
 |---|---|---|
 | `QUORUMGIT_DATA_DIR` | State root: `quorumgit.db` and managed worktrees | `~/.quorumgit` |
 | `QUORUMGIT_AGENT` | Agent identity for CLI commands and governed pushes | unset |
+| `QUORUMGIT_MCP_TOKEN` | The token `quorumgit mcp serve` acts with; set by the MCP client's configuration, never on the command line | unset |
 
 There is deliberately no external-database option and no connection-string configuration: QuorumGit owns one local database file and fails loudly when it is missing or fails its contract check.
 
@@ -449,6 +474,7 @@ There is deliberately no external-database option and no connection-string confi
 QuorumGit v1 coordinates **cooperating agents**; the adversary is *accident, not malice*.
 
 - Agent identity is asserted (`QUORUMGIT_AGENT`), not cryptographically authenticated. Any local process can claim to be any agent.
+- The MCP server is the exception: it acts only as the agent a bearer token was issued to. That protects MCP clients from one another; it does not protect against a local process that can run the CLI or write the database.
 - The trust root is write access to the database and the filesystem. An actor with either can bypass governance.
 - The hooks govern `git push` only. Direct ref manipulation inside a repository bypasses them.
 - A claim's scopes are measured against the mainline: the default branch and the protected refs. Content that reached the mainline is not charged to a claim that later merges it, so if the default branch is not protected, a change pushed there directly (subject to protected paths) is never checked against any claim. Protect the default branch.
@@ -459,7 +485,7 @@ These are the correct trade-offs for preventing well-intentioned agents from col
 
 ## Non-goals (v1)
 
-No daemon for governance (the optional room dispatcher is the only long-running process). No network transport or multi-node consensus. No secondary storage backend of any kind. No automatic task assignment. No MCP server yet (planned for conversation rooms, as a thin wrapper over the same functions the CLI calls).
+No daemon for governance (the optional room dispatcher is the only long-running process). No network transport or multi-node consensus. No secondary storage backend of any kind. No automatic task assignment. The MCP server covers conversation rooms only; its HTTP transport and governance tools are later milestones.
 
 ## Development
 
