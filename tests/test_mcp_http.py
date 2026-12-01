@@ -11,6 +11,7 @@ import json
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -198,9 +199,23 @@ def test_missing_malformed_unknown_and_revoked_tokens_get_401(env, server):
 
 
 def test_the_token_is_checked_before_the_body_is_read(env, server):
-    """An unauthenticated client cannot make the server read a large body."""
-    status, _, _ = _request(server, raw=b"x" * (mcp_http.MAX_BODY_BYTES * 4))
-    assert status == 401
+    """An unauthenticated client cannot make the server read a body at all.
+
+    The request announces a large body but sends none. A server that read the
+    body before checking the token would wait for it and the read below would
+    time out; this one answers 401 from the headers alone.
+    """
+    with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /mcp HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{server.port}\r\n".encode()
+            + b"Content-Type: application/json\r\n"
+            + f"Content-Length: {mcp_http.MAX_BODY_BYTES * 4}\r\n\r\n".encode()
+        )
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        assert response.status == 401
+        assert response.getheader("Connection") == "close"
 
 
 def test_the_token_never_appears_in_responses(env, server):
@@ -258,8 +273,19 @@ def test_only_post_to_the_endpoint_is_served(env, server):
 def test_size_type_and_length_limits(env, server):
     _, conn = env
     token = _token(conn, "alpha")
-    big = b'{"x": "' + b"a" * mcp_http.MAX_BODY_BYTES + b'"}'
-    assert _request(server, token=token, raw=big)[0] == 413
+    # Announce an oversized body without sending it: the server refuses from
+    # the headers, without reading (or waiting for) the body.
+    with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /mcp HTTP/1.1\r\n"
+            + f"Host: 127.0.0.1:{server.port}\r\n".encode()
+            + f"Authorization: Bearer {token}\r\n".encode()
+            + b"Content-Type: application/json\r\n"
+            + f"Content-Length: {mcp_http.MAX_BODY_BYTES + 1}\r\n\r\n".encode()
+        )
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        assert response.status == 413
     ping = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
     assert _request(server, token=token, body=ping,
                     headers={"Content-Type": "text/plain"})[0] == 415
