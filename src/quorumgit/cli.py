@@ -22,6 +22,7 @@ from . import (
     git_objects,
     handoff,
     mcp,
+    mcp_http,
     registry,
     rooms,
     store,
@@ -987,6 +988,11 @@ def cmd_room_resume(args, cfg) -> int:
 
 
 def cmd_mcp_serve(args, cfg) -> int:
+    if args.http:
+        return mcp_http.serve_http(cfg, args.http, allowed_hosts=args.allow_host,
+                                   allowed_origins=args.allow_origin)
+    if args.allow_host or args.allow_origin:
+        raise SystemExit("--allow-host and --allow-origin apply only with --http.")
     return mcp.serve_stdio(cfg, os.environ.get(mcp.TOKEN_ENV))
 
 
@@ -1331,7 +1337,20 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_parser = sub.add_parser(
         "mcp", help="the MCP server for conversation rooms"
     ).add_subparsers(dest="sub", required=True)
-    add("serve", cmd_mcp_serve, parent=mcp_parser)
+    add("serve", cmd_mcp_serve, lambda sp: (
+        sp.add_argument("--http", metavar="HOST:PORT",
+                        help="serve Streamable HTTP on a loopback address "
+                             "(e.g. 127.0.0.1:8765) instead of stdio; every "
+                             "request authenticates with its own bearer token"),
+        sp.add_argument("--allow-host", action="append", default=[],
+                        metavar="NAME[:PORT]",
+                        help="also accept this Host header (the name your TLS "
+                             "proxy forwards with); repeatable"),
+        sp.add_argument("--allow-origin", action="append", default=[],
+                        metavar="SCHEME://HOST[:PORT]",
+                        help="accept requests carrying this browser Origin; "
+                             "repeatable (default: none)"),
+    ), parent=mcp_parser)
     token = mcp_parser.add_parser("token").add_subparsers(dest="token_sub",
                                                           required=True)
     add("issue", cmd_mcp_token_issue, lambda sp: (
