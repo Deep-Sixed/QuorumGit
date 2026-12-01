@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 
@@ -20,6 +21,7 @@ from . import (
     gate,
     git_objects,
     handoff,
+    mcp,
     registry,
     rooms,
     store,
@@ -965,6 +967,60 @@ def cmd_dispatch(args, cfg) -> int:
     return 0
 
 
+def cmd_room_pause(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.pause(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"room {room['name']} paused: no new turn starts until it is resumed")
+    return 0
+
+
+def cmd_room_resume(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.resume(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"room {room['name']} resumed")
+    return 0
+
+
+# ------------------------------------------------------------- MCP server
+
+
+def cmd_mcp_serve(args, cfg) -> int:
+    return mcp.serve_stdio(cfg, os.environ.get(mcp.TOKEN_ENV))
+
+
+def cmd_mcp_token_issue(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        token = mcp.issue_token(conn, args.name, actor=_agent(args, cfg),
+                                label=args.label or "")
+        conn.commit()
+    print(f"MCP token for {args.name} (shown once; store it as a secret):",
+          file=sys.stderr)
+    print(token)
+    return 0
+
+
+def cmd_mcp_token_list(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        tokens = mcp.list_tokens(conn)
+    for t in tokens:
+        state = "revoked" if t["revoked_at"] else "active"
+        print(f"{t['id']}\t{t['agent']}\t{state}\t{t['label'] or '-'}"
+              f"\tissued by {t['created_by'] or '-'}")
+    if not tokens:
+        print("no MCP tokens")
+    return 0
+
+
+def cmd_mcp_token_revoke(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        mcp.revoke_token(conn, args.token_id, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"MCP token {args.token_id} revoked")
+    return 0
+
+
 def cmd_room_close(args, cfg) -> int:
     with store.session(cfg) as conn:
         room = rooms.close_room(conn, args.name, actor=_agent(args, cfg))
@@ -1263,6 +1319,31 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("name"),
         sp.add_argument("--agent", help="room owner or an operator"),
     ), parent=room)
+    add("pause", cmd_room_pause, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="operator pausing the room"),
+    ), parent=room)
+    add("resume", cmd_room_resume, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="operator resuming the room"),
+    ), parent=room)
+
+    mcp_parser = sub.add_parser(
+        "mcp", help="the MCP server for conversation rooms"
+    ).add_subparsers(dest="sub", required=True)
+    add("serve", cmd_mcp_serve, parent=mcp_parser)
+    token = mcp_parser.add_parser("token").add_subparsers(dest="token_sub",
+                                                          required=True)
+    add("issue", cmd_mcp_token_issue, lambda sp: (
+        sp.add_argument("name", help="agent the token acts as"),
+        sp.add_argument("--label", help="a note to tell tokens apart"),
+        sp.add_argument("--agent", help="operator issuing the token"),
+    ), parent=token)
+    add("list", cmd_mcp_token_list, parent=token)
+    add("revoke", cmd_mcp_token_revoke, lambda sp: (
+        sp.add_argument("token_id", type=int),
+        sp.add_argument("--agent", help="operator revoking the token"),
+    ), parent=token)
     return p
 
 
@@ -1283,6 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
         adapters.AdapterError,
         dispatcher.DispatcherError,
         git_objects.GitObjectError,
+        mcp.McpError,
     ) as exc:
         print(f"[quorumgit] ERROR: {exc}", file=sys.stderr)
         return 1

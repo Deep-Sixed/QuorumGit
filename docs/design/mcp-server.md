@@ -1,6 +1,6 @@
 # Design: the QuorumGit MCP server and OmniLink ACP integration (milestone 5)
 
-Status: **proposal, for review before any implementation.**
+Status: **accepted** (owner decisions in §10). Milestone 5a (stdio) is implemented.
 Builds on: [conversation-rooms.md](conversation-rooms.md) (rooms, adapters,
 dispatcher; PRs #38–#42).
 
@@ -249,15 +249,20 @@ needed). Security:
 - **Later:** per-principal upstream credentials in OmniLink (removes
   one-upstream-per-agent); `room_propose`; A2A; REST.
 
-## 10. Decisions and verifications for the owner
+## 10. Owner decisions
 
-1. **Route from the gateway to the agent host (§6):** A (a shared private
-   network; recommended), B (publish the listener through a tunnel), or C (an
-   outbound connector)?
-2. **Adopt** one OmniLink upstream per QuorumGit agent token for 5c, with a
-   per-principal credential feature in OmniLink as a later improvement?
-3. **Operator tokens over MCP:** `room_close`, `room_pause`, `room_resume` (and
-   operator-wide `room_list`) need an operator-role token. Issue one only to a
-   principal you want acting as an operator — or keep those three CLI-only?
-4. **`room_create` by assistants:** authorized creators (for example the
-   `chatgpt` agent) may start rooms and post the opening message. Agreed?
+1. **Operator tools over MCP:** allowed, only for a token whose agent holds the
+   operator role at the time of the call (checked on every call; no bootstrap
+   mode). Close, pause and resume are never available to other agents.
+2. **`room_create` by assistants:** allowed for operators and for agents an
+   operator explicitly authorized (`room allow-creator`).
+3. **Governance tools** (claims, checkpoints, approvals, votes, handoffs): a
+   separate milestone, after room communication is operational. They are not
+   exposed by milestones 5a–5c.
+4. **Deferred to 5c:** the route from the gateway to the agent host (§6), and
+   whether to keep one OmniLink upstream per agent token or add generic
+   per-principal upstream credentials to OmniLink.
+5. **Standing:** QuorumGit stays public, provider-neutral and on native SQLite 3
+   only. Real hostnames, network addresses, credentials and deployment
+   topology belong in private operator configuration, never in this
+   repository.

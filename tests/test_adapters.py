@@ -6,6 +6,7 @@ the suite never needs a real agent CLI, network access, or credentials.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -378,3 +379,25 @@ def test_kill_process_group_reports_a_group_it_may_not_signal(monkeypatch):
 
     monkeypatch.setattr(os, "killpg", fake_killpg)
     assert adapters.kill_process_group(12345) is False
+
+
+def test_reported_error_in_a_json_lines_result_is_a_failure(cfg):
+    """error_path applies to the JSON-lines event the reply comes from."""
+    profile = _install(cfg, "fake-jsonl-err", _profile_text(
+        "jsonl", JSONL_RESULT.replace(
+            'match = { type = "turn.completed" }',
+            'match = { type = "turn.completed" }\nerror_path = "$.is_error"', 1)))
+    started = json.dumps({"type": "thread.started", "thread_id": "t-1"})
+
+    def done(text: str, is_error: bool) -> str:
+        return json.dumps({"type": "turn.completed", "text": text, "is_error": is_error})
+
+    failed = "\n".join([started, done("quota exhausted", True)])
+    with pytest.raises(adapters.InvocationFailed, match="quota exhausted"):
+        adapters.parse_output(profile, failed, out_file_text=None)
+    # Only the event the reply is taken from counts: an earlier error event
+    # followed by a successful final one is a success.
+    recovered = "\n".join([started, done("retrying", True),
+                           done("Answer.\nSTATUS: CONTINUE", False)])
+    text, session = adapters.parse_output(profile, recovered, out_file_text=None)
+    assert text == "Answer.\nSTATUS: CONTINUE" and session == "t-1"

@@ -397,15 +397,31 @@ def _extract(extraction: Extraction, stdout: str, *, last: bool) -> Any:
     return None
 
 
+def _reported_error(profile: Profile, stdout: str) -> bool:
+    """Whether the program flagged its own result as an error (``error_path``).
+
+    For JSON-lines output the flag is read from the event the reply is taken
+    from (the last matching event with a result), so an error reported there
+    is never accepted as the reply.
+    """
+    if not profile.error_path:
+        return False
+    if profile.result.source == "stdout_json":
+        return bool(_resolve(_json_document(stdout), profile.error_path))
+    if profile.result.source != "stdout_jsonl":
+        return False
+    assert profile.result.path is not None
+    events = _matching(_jsonl_events(stdout), profile.result.match)
+    with_result = [e for e in events if _resolve(e, profile.result.path) is not None]
+    chosen = with_result or events
+    return bool(chosen and _resolve(chosen[-1], profile.error_path))
+
+
 def parse_output(
     profile: Profile, stdout: str, *, out_file_text: str | None
 ) -> tuple[str, str | None]:
     """The reply text and session id, from the fields the profile declares only."""
-    if (
-        profile.error_path
-        and profile.result.source == "stdout_json"
-        and _resolve(_json_document(stdout), profile.error_path)
-    ):
+    if _reported_error(profile, stdout):
         detail = _extract(profile.result, stdout, last=True)
         raise InvocationFailed(
             f"{profile.name} reported an error: {str(detail)[:500]}"

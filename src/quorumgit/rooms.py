@@ -66,7 +66,7 @@ def _sha256(text: str) -> str:
 _ROOM_COLUMNS = (
     "id, name, topic, mode, schedule, owner_agent_id, status, max_turns, "
     "min_turns, max_attempts, turns_reserved, outcome, outcome_detail, "
-    "created_at, closed_at, deadline_at"
+    "created_at, closed_at, deadline_at, paused_at, paused_by_agent_id"
 )
 
 
@@ -92,7 +92,16 @@ def _room_dict(conn: Connection, row) -> dict:
         "created_at": row[13],
         "closed_at": row[14],
         "deadline_at": row[15],
+        "paused_at": row[16],
+        "paused_by": _agent_name(conn, row[17]),
     }
+
+
+def _agent_name(conn: Connection, agent_id: int | None) -> str | None:
+    if agent_id is None:
+        return None
+    row = conn.execute("SELECT name FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    return row[0] if row else None
 
 
 def get_room(conn: Connection, name: str) -> dict:
@@ -533,7 +542,7 @@ def claim(
     """
     begin_immediate(conn)
     room = get_room(conn, name)
-    if room["status"] != "running":
+    if room["status"] != "running" or room["paused_at"] is not None:
         return None
     delivery = live_delivery(conn, room["id"])
     if delivery is None or delivery["state"] != "pending":
@@ -761,21 +770,45 @@ def fail(
     return {"state": state}
 
 
-def reply(conn: Connection, name: str, body: str, *, agent: str) -> dict:
+def reply(
+    conn: Connection,
+    name: str,
+    body: str,
+    *,
+    agent: str,
+    delivery_id: int | None = None,
+    manual_only: bool = False,
+) -> dict:
     """Hand-driven turn: the seated agent whose turn it is posts its reply.
 
-    Uses the same claim/complete path the dispatcher will, in one transaction.
+    Uses the same claim/complete path the dispatcher does, in one transaction.
+    ``delivery_id``, when given, must name the live delivery, so a stale or
+    repeated submission is refused rather than recorded as a later turn.
+    ``manual_only`` refuses a seat the dispatcher answers.
     """
     begin_immediate(conn)
     room = get_room(conn, name)
     _require_not_closed(room)
+    if room["paused_at"] is not None:
+        raise RoomError(f"Room {name} is paused; no turn can start until it resumes.")
     delivery = live_delivery(conn, room["id"])
     if delivery is None or delivery["state"] != "pending":
         state = delivery["state"] if delivery else "none"
         raise RoomError(f"Room {name} is not waiting for a reply (delivery: {state}).")
+    if delivery_id is not None and delivery["id"] != delivery_id:
+        raise RoomError(
+            f"Delivery {delivery_id} is not the turn {name} is waiting for; "
+            "it was already answered or replaced. Read the room again."
+        )
     if delivery["agent"] != agent:
         raise RoomError(
             f"It is {delivery['agent']}'s turn in {name}, not {agent}'s."
+        )
+    if manual_only and participant(conn, delivery["participant_id"])[
+        "adapter_profile"
+    ] != MANUAL_PROFILE:
+        raise RoomError(
+            f"{agent}'s seat in {name} is answered by the dispatcher, not by hand."
         )
     claimed = claim(conn, name, claimed_by=f"manual:{agent}", lease_seconds=0)
     if claimed is None:
@@ -812,6 +845,46 @@ def close_room(conn: Connection, name: str, *, actor: str | None) -> dict:
     _require_owner_or_operator(conn, room, actor, "Closing a room")
     _close(conn, room, "closed_by_owner", actor=actor)
     return get_room(conn, name)
+
+
+def require_operator(conn: Connection, actor: str | None, action: str) -> None:
+    """Strict: the actor must be a registered operator. No bootstrap mode."""
+    if not actor or registry.get_agent(conn, actor)["role"] != "operator":
+        raise RoomError(f"{action} requires an operator.")
+
+
+def _set_paused(conn: Connection, name: str, *, paused: bool, actor: str | None) -> dict:
+    begin_immediate(conn)
+    room = get_room(conn, name)
+    action = "Pausing a room" if paused else "Resuming a room"
+    require_operator(conn, actor, action)
+    _require_not_closed(room)
+    if (room["paused_at"] is not None) == paused:
+        raise RoomError(f"Room {name} is {'already' if paused else 'not'} paused.")
+    if paused:
+        actor_id = registry.get_agent(conn, actor)["id"] if actor else None
+        conn.execute(
+            "UPDATE rooms SET paused_at = unixepoch(), paused_by_agent_id = ? "
+            "WHERE id = ?",
+            (actor_id, room["id"]),
+        )
+    else:
+        conn.execute(
+            "UPDATE rooms SET paused_at = NULL, paused_by_agent_id = NULL WHERE id = ?",
+            (room["id"],),
+        )
+    audit.record(conn, "room.paused" if paused else "room.resumed", "room",
+                 room["id"], agent=actor, detail={"room": name})
+    return get_room(conn, name)
+
+
+def pause(conn: Connection, name: str, *, actor: str | None) -> dict:
+    """Stop new turns from starting. A turn already running finishes."""
+    return _set_paused(conn, name, paused=True, actor=actor)
+
+
+def resume(conn: Connection, name: str, *, actor: str | None) -> dict:
+    return _set_paused(conn, name, paused=False, actor=actor)
 
 
 def show(conn: Connection, name: str) -> dict:
@@ -975,7 +1048,8 @@ def rooms_with_pending_turns(conn: Connection) -> list[str]:
             SELECT r.name FROM rooms r
             JOIN room_deliveries d ON d.room_id = r.id AND d.state = 'pending'
             JOIN room_participants p ON p.id = d.participant_id
-            WHERE r.status = 'running' AND p.adapter_profile <> ?
+            WHERE r.status = 'running' AND r.paused_at IS NULL
+              AND p.adapter_profile <> ?
             ORDER BY d.id
             """,
             (MANUAL_PROFILE,),

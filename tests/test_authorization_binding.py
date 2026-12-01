@@ -48,6 +48,7 @@ UPGRADE_MIGRATIONS = [
     "011_quorum_consumer_separation.sql",
     "012_rooms.sql",
     "013_dispatcher.sql",
+    "014_mcp.sql",
 ]
 
 
