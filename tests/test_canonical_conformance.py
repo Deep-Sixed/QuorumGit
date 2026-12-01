@@ -4,11 +4,10 @@ Every accept vector is compared against a **committed** canonical form and
 digest, not against another live implementation: two implementations agreeing
 proves only that they agree, and they can agree by being identically wrong.
 
-tests/vectors/canonicalization.json is a byte-exact copy of the EVECOR Notary
-v1 vectors (evecor.notary.vectors.v1, sha256 0f1f71b3bfae727d055ae7e800492a735a08f76ac4f49528f22e955d8a5237f7).
-It is vendored so this repository's CI can run the suite on its own. If the
-file is missing the module raises rather than skipping: a conformance test that
-silently skips certifies nothing while appearing green.
+tests/vectors/canonicalization.json holds QuorumGit's canonicalization vectors
+(quorumgit.canonicalization.vectors.v1), pinned by SHA-256 so any edit is
+deliberate. If the file is missing the module raises rather than skipping: a
+conformance test that silently skips certifies nothing while appearing green.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ from quorumgit.canonical import (
 from tests.conftest import ensure_agent
 
 _VECTORS = Path(__file__).parent / "vectors" / "canonicalization.json"
-_VECTORS_SHA256 = "0f1f71b3bfae727d055ae7e800492a735a08f76ac4f49528f22e955d8a5237f7"
+_VECTORS_SHA256 = "edfc99239efe9bb8de5c034a4eefe9aa415b2d7a2c1d10973a60389fc6a27fc2"
 
 if not _VECTORS.exists():
     raise RuntimeError(f"Canonicalization vectors not found at {_VECTORS}.")
@@ -89,7 +88,7 @@ def test_realistic_operations_hash_identically_to_previous_implementation():
     """operation_hash carries approval identity and idempotency, so in-profile
     operations recorded before this change must keep their exact hash."""
     for payload in (
-        {"type": "force_push", "repository": "EVECOR", "branch": "main"},
+        {"type": "force_push", "repository": "example", "branch": "main"},
         {"type": "merge", "repository": "QuorumGit", "pr": 12, "approvers": ["a", "b"]},
         {"repository": "z", "type": "a", "nested": {"b": 1, "A": 2}, "list": [3, 1, 2]},
         {
