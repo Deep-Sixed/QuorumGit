@@ -1,12 +1,12 @@
 """Canonical JSON serialization and stable hashing.
 
-Every hashed artifact in QuorumGit (approval operations, handoff records)
-goes through this single implementation so hashes are reproducible across
-processes and time.
+Approval operations are hashed through this single implementation (via
+``gate.operation_hash``) so their hashes are reproducible across processes
+and time.
 
 Conforms to RFC 8785 (JSON Canonicalization Scheme) under a restricted
-profile: strings (without lone surrogates), booleans, null, integers within +/-(2**53-1), arrays, and
-objects with string keys. The implementation is self-contained rather than
+profile: strings (without lone surrogates), booleans, null, integers within
++/-(2**53-1), arrays, and objects with string keys. The implementation is self-contained rather than
 imported from a shared package: QuorumGit is independently distributable, and
 a dependency for ~40 lines costs more than it saves. Conformance is proved
 against committed vectors (tests/vectors/canonicalization.json), not against
@@ -74,8 +74,12 @@ def _prepare(value: Any, path: str = "$") -> Any:
     if isinstance(value, int):
         if not (MIN_SAFE_INT <= value <= MAX_SAFE_INT):
             raise CanonicalError(
-                f"{path}: integer {value} outside +/-(2**53-1); JCS number "
-                f"formatting is not guaranteed to agree beyond that range"
+                # The value itself is not echoed: str() of a very large int
+                # raises ValueError (sys.set_int_max_str_digits), which would
+                # escape callers that handle only CanonicalError.
+                f"{path}: integer outside +/-(2**53-1) "
+                f"({value.bit_length()} bits); JCS number formatting is not "
+                f"guaranteed to agree beyond that range"
             )
         return value
 
@@ -95,10 +99,15 @@ def _prepare(value: Any, path: str = "$") -> Any:
             if not isinstance(key, str):
                 raise CanonicalError(
                     f"{path}: object keys must be strings, got "
-                    f"{type(key).__name__} ({key!r})"
+                    f"{type(key).__name__}"
                 )
             _check_text(key, path, "object key")  # _utf16_order would raise
-        return {k: _prepare(value[k], f"{path}.{k}") for k in sorted(value, key=_utf16_order)}
+        # Keys are quoted as JSON in the path, so "a.b", "a[0]", or a key with
+        # a newline or control character cannot be mistaken for nesting.
+        return {
+            k: _prepare(value[k], f"{path}[{json.dumps(k)}]")
+            for k in sorted(value, key=_utf16_order)
+        }
 
     raise CanonicalError(f"{path}: unsupported type {type(value).__name__}")
 

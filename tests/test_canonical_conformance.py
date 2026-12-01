@@ -15,7 +15,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -72,6 +75,8 @@ def test_accept_vector_matches_committed_form(vector):
         pytest.param({"x": float("inf")}, id="infinity"),
         pytest.param({"x": b"bytes"}, id="unsupported_type"),
         pytest.param({"x": [{"y": 0.1}]}, id="nested_float"),
+        pytest.param({"x": 10**5000}, id="integer_beyond_str_digit_limit"),
+        pytest.param({10**5000: "a"}, id="huge_int_key"),
         pytest.param({"\ud800": 1}, id="lone_surrogate_key"),
         pytest.param({"x": "a\udfffb"}, id="lone_surrogate_value"),
         pytest.param({"x": [{"y": "\ud83d"}]}, id="nested_lone_surrogate"),
@@ -158,17 +163,69 @@ def test_lone_surrogate_from_cli_json_is_a_gate_error():
             gate.operation_hash(json.loads(text))
 
 
+def test_error_paths_quote_keys_unambiguously():
+    """A dotted key and real nesting must not report the same location."""
+    with pytest.raises(CanonicalError) as dotted:
+        canonical_json({"a.b": 1.5})
+    with pytest.raises(CanonicalError) as nested:
+        canonical_json({"a": {"b": 1.5}})
+    assert str(dotted.value).startswith('$["a.b"]:')
+    assert str(nested.value).startswith('$["a"]["b"]:')
+    with pytest.raises(CanonicalError) as newline:
+        canonical_json({"a\nb": 1.5})
+    assert "\n" not in str(newline.value)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"x": float("nan")}, id="nan"),
+        pytest.param({"x": "\ud800"}, id="lone_surrogate_value"),
+        pytest.param({"\udfff": 1}, id="lone_surrogate_key"),
+        pytest.param({"x": 10**5000}, id="huge_integer"),
+    ],
+)
 def test_out_of_profile_approval_request_is_refused_and_records_nothing(
-    conn, approval_repo
+    conn, approval_repo, bad
 ):
     ensure_agent(conn, "requester")
     before = conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
     with pytest.raises(gate.GateError):
         gate.request_approval(
             conn,
-            {"type": "test_op", "repository": approval_repo, "x": float("nan")},
+            {"type": "test_op", "repository": approval_repo, **bad},
             requested_by="requester",
         )
     conn.rollback()
     after = conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0]
     assert after == before
+
+
+def test_cli_refuses_lone_surrogate_without_traceback(committed_conn, cfg):
+    """The real entry point: `quorumgit approve hash/request` with a \\ud800
+    escape exits 1 with a QuorumGit error, not a UnicodeEncodeError traceback,
+    and records no approval."""
+    ensure_agent(committed_conn, "cli-requester")
+    committed_conn.commit()
+    count = "SELECT COUNT(*) FROM approvals"
+    before = committed_conn.execute(count).fetchone()[0]
+    env = {**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)}
+    env.pop("QUORUMGIT_AGENT", None)
+    for operation in (
+        '{"type":"test_op","repository":"r","\\ud800":1}',
+        '{"type":"test_op","repository":"r","x":"\\ud800"}',
+    ):
+        for args in (
+            ["approve", "hash", operation],
+            ["approve", "request", operation, "--agent", "cli-requester"],
+        ):
+            result = subprocess.run(
+                [sys.executable, "-m", "quorumgit", *args],
+                capture_output=True, text=True, env=env, check=False,
+            )
+            assert result.returncode == 1, (args, result.stderr)
+            assert "[quorumgit] ERROR:" in result.stderr
+            assert "lone surrogate" in result.stderr
+            assert "Traceback" not in result.stderr
+    committed_conn.rollback()
+    assert committed_conn.execute(count).fetchone()[0] == before
