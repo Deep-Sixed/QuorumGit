@@ -1,0 +1,31 @@
+# systemd user unit for the QuorumGit MCP server over Streamable HTTP.
+# Install: see docs/deploy/mcp-http.md. Copy to
+#   ~/.config/systemd/user/quorumgit-mcp.service
+# then: systemctl --user daemon-reload && systemctl --user enable --now quorumgit-mcp
+
+[Unit]
+Description=QuorumGit MCP server (conversation rooms over Streamable HTTP)
+Documentation=https://github.com/Deep-Sixed/QuorumGit/blob/main/docs/deploy/mcp-http.md
+
+[Service]
+Type=simple
+# Loopback only: QuorumGit refuses any other address. Remote clients reach it
+# through a TLS-terminating proxy that forwards to this port. If that proxy
+# forwards a different Host header, allow it with --allow-host <name>.
+ExecStart=%h/.local/bin/quorumgit mcp serve --http 127.0.0.1:8765
+
+Environment=QUORUMGIT_DATA_DIR=%h/.quorumgit
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# No token here: every HTTP request carries its own agent's bearer token.
+UnsetEnvironment=QUORUMGIT_MCP_TOKEN QUORUMGIT_AGENT
+
+Restart=on-failure
+RestartSec=10
+# SIGTERM stops accepting requests and lets those in progress finish.
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

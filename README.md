@@ -2,7 +2,7 @@
 
 **Git governance for multiple coding agents sharing one repository.**
 
-QuorumGit prevents coding agents (or humans) working the same codebase from stepping on each other: claiming the same task twice, editing the same checkout, touching overlapping paths, abandoning work without a trail, or force-pushing over someone else's branch. It is a CLI and an embedded database — no daemon, no server, no background process — and every rule it enforces leaves an append-only audit record.
+QuorumGit prevents coding agents (or humans) working the same codebase from stepping on each other: claiming the same task twice, editing the same checkout, touching overlapping paths, abandoning work without a trail, or force-pushing over someone else's branch. It is a CLI and an embedded database: governance needs no daemon, no server and no background process, and every rule it enforces leaves an append-only audit record.
 
 ```
 agent-one ──┐
@@ -335,7 +335,7 @@ quorumgit dispatch             # or keep polling for new turns (Ctrl-C to stop)
 quorumgit room alerts          # rooms that need you
 ```
 
-The dispatcher is QuorumGit's only long-running process, and nothing depends on it: if it is not running, rooms simply wait. For each turn it claims the delivery, renders the prompt from the store (a briefing on a participant's first turn, then only the messages it has not yet seen, each line prefixed `| ` and attributed by QuorumGit so text inside a message cannot pose as another speaker), runs the seat's [adapter profile](#agent-adapters) with no database transaction open, and accepts the reply only if the turn is still claimed under the same fence. Only one dispatcher runs at a time (it holds a renewable lease); on start it recovers turns a previous one left running — killing their recorded process group if it can still be theirs — and marks them `uncertain`.
+The dispatcher is optional, and nothing depends on it: if it is not running, rooms simply wait. For each turn it claims the delivery, renders the prompt from the store (a briefing on a participant's first turn, then only the messages it has not yet seen, each line prefixed `| ` and attributed by QuorumGit so text inside a message cannot pose as another speaker), runs the seat's [adapter profile](#agent-adapters) with no database transaction open, and accepts the reply only if the turn is still claimed under the same fence. Only one dispatcher runs at a time (it holds a renewable lease); on start it recovers turns a previous one left running — killing their recorded process group if it can still be theirs — and marks them `uncertain`.
 
 | Situation | What happens |
 |---|---|
@@ -367,6 +367,8 @@ Identity comes from the token, never from a tool argument: an operator issues on
 | `room_list`, `room_show`, `room_status`, `room_reply` | any agent with a token (reading only rooms it sits in or owns; replying only on its own manual seat, with the `delivery_id` of its pending turn) |
 | `room_create` | operators, and agents an operator authorized with `room allow-creator` |
 | `room_close`, `room_pause`, `room_resume` | operators only |
+
+The same tools are served over **Streamable HTTP** with `quorumgit mcp serve --http 127.0.0.1:<port>`, for MCP clients that connect over a network, such as a gateway. That listener binds to loopback only, takes each request's identity from its own `Authorization: Bearer` token (so one listener serves many agents), checks `Host` and `Origin` against DNS rebinding, and limits request size. Remote clients reach it through a TLS-terminating proxy; setup, the systemd unit and the exact checks are in [docs/deploy/mcp-http.md](docs/deploy/mcp-http.md).
 
 Over MCP, authorization is strict: the CLI's bootstrap mode never applies, a room the caller may not see is reported exactly like a missing one, and every call — refused or not — is audited as `mcp.call`. Nothing reachable through MCP issues tokens, changes roles, authorizes room creators, or touches approvals, so an agent cannot raise its own permissions through it. Governance commands are not exposed over MCP.
 
@@ -427,6 +429,7 @@ quorumgit adapter check codex     # validate one and show exactly what it would 
 | `quorumgit room close <name>` | Close a room (owner or operator) |
 | `quorumgit room pause <name>` / `room resume <name>` | Stop new turns from starting / allow them again (operator only) |
 | `quorumgit mcp serve` | Serve rooms to an MCP client over stdio, as the agent whose token is in `QUORUMGIT_MCP_TOKEN` |
+| `quorumgit mcp serve --http 127.0.0.1:<port> [--allow-host <name>]… [--allow-origin <origin>]…` | Serve rooms over Streamable HTTP on loopback; each request authenticates with its own bearer token |
 | `quorumgit mcp token issue <agent> [--label <l>]` / `token list` / `token revoke <id>` | Issue (printed once), list, or revoke MCP tokens (issue and revoke: operator only) |
 | `quorumgit dispatch [--once] [--room <name>] [--poll-seconds <s>]` | Run room turns unattended through adapter profiles (one dispatcher at a time) |
 | `quorumgit dispatch --status` | Show the dispatcher lease, waiting rooms, and open alerts (runs nothing) |
@@ -463,7 +466,7 @@ There is deliberately no external-database option and no connection-string confi
 
 ## Design properties
 
-- **Governance is CLI-only, with no daemon.** Every governance operation is a short-lived transaction. Lease expiry is computed from timestamps at read time. There is no scheduler and no cron, and nothing in governance needs a process kept alive: the store is a file. The one optional long-running process, `quorumgit dispatch`, only runs conversation-room turns; nothing else depends on it.
+- **Governance is CLI-only, with no daemon.** Every governance operation is a short-lived transaction. Lease expiry is computed from timestamps at read time. There is no scheduler and no cron, and nothing in governance needs a process kept alive: the store is a file. The optional long-running processes, `quorumgit dispatch` and `quorumgit mcp serve`, serve conversation rooms only; nothing in governance depends on them.
 - **One store, fail-loud.** One SQLite file, no second backend, no degraded operation. If the store is missing or fails its contract check, commands exit non-zero and say why.
 - **Concurrency-safe where it counts.** Every governance write takes the database's single-writer reservation (`BEGIN IMMEDIATE`) before it reads, and pairs it with guarded conditional updates. Approval voting and consumption, takeover ownership transitions, and handoff resolution all serialize; races produce exactly one winner and an explicit error for the loser — verified by concurrent two-connection tests, not by inspection. Because the reservation covers the whole database rather than one row, it also closes the cross-task branch collision that per-task row locks did not.
 - **Verified continuation.** Checkpoint and handoff commits must exist in the registered repository (and be reachable from the claimed branch when it exists). The continuation contract survives restarts: every state change is committed to the database file, so claims, handoffs, and audit history are intact for the next process that opens it.
@@ -485,7 +488,7 @@ These are the correct trade-offs for preventing well-intentioned agents from col
 
 ## Non-goals (v1)
 
-No daemon for governance (the optional room dispatcher is the only long-running process). No network transport or multi-node consensus. No secondary storage backend of any kind. No automatic task assignment. The MCP server covers conversation rooms only; its HTTP transport and governance tools are later milestones.
+No daemon for governance (the optional room dispatcher and MCP server serve conversation rooms only). No multi-node consensus; the only network listener is the optional loopback MCP server. No secondary storage backend of any kind. No automatic task assignment. The MCP server covers conversation rooms only; governance tools are a later milestone.
 
 ## Development
 

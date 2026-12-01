@@ -1,6 +1,7 @@
 # Design: the QuorumGit MCP server and OmniLink ACP integration (milestone 5)
 
-Status: **accepted** (owner decisions in §10). Milestone 5a (stdio) is implemented.
+Status: **accepted** (owner decisions in §10). Milestones 5a (stdio) and 5b
+(Streamable HTTP, [docs/deploy/mcp-http.md](../deploy/mcp-http.md)) are implemented.
 Builds on: [conversation-rooms.md](conversation-rooms.md) (rooms, adapters,
 dispatcher; PRs #38–#42).
 
