@@ -1,11 +1,22 @@
 # Design: conversation rooms and the autonomous dispatcher
 
-Status: **implemented** through milestone 5 (migrations `012_rooms.sql`,
-`013_dispatcher.sql`, `014_mcp.sql`; PRs #38–#47). This document was written as
-the pre-implementation proposal against `main` at `07f4843` (migrations through
-`011`) and is kept as the design record. Where it differs from the shipped
-behavior, the current references are the [README](../../README.md), the example
-profiles in [docs/adapters/](../adapters/), and the MCP design in
+Status: this document was written as the pre-implementation proposal against
+`main` at `07f4843` (migrations through `011`) and is kept as the design
+record. Against its milestones (§12):
+
+| Milestone | State |
+|---|---|
+| 1 — store and room CLI (`012_rooms.sql`) | Implemented and merged (PR #39; this design, PR #38) |
+| 2 — generic adapter and example profiles | Implemented and merged (PR #40) |
+| 3 — dispatcher (`013_dispatcher.sql`) | Implemented and merged (PR #41) |
+| 4 — dispatcher as a service: systemd unit, clean stops, `dispatch --status`, `adapter probe` | Implemented and merged (PR #42); no live-acceptance result is recorded in this repository |
+| 5 — MCP server (`014_mcp.sql`) | Implemented and merged (PRs #45–#46); OmniLink deployment is approved but not deployed or validated — see [mcp-server.md](mcp-server.md) |
+| 6 — A2A / REST | Not implemented |
+| 7 — work rooms | Not implemented |
+
+Where this proposal differs from the shipped behavior, the current references
+are the [README](../../README.md), the example profiles in
+[docs/adapters/](../adapters/), and the MCP design in
 [mcp-server.md](mcp-server.md).
 
 ## 1. Goal

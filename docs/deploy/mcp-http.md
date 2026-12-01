@@ -75,9 +75,11 @@ as `mcp.call`.
    of the command line: `QUORUMGIT_MCP_ALLOW_HOSTS=<name>[,<name>...]` in
    `~/.config/quorumgit/mcp.env` (mode `0600`).
 
-   The route from the client to that proxy (a private network, a tunnel, or an
-   outbound connector) is the operator's choice; see §6 of the design. The
-   OmniLink setup through a tunnel is in [omnilink.md](omnilink.md).
+   The route from the client to the listener (a private network, a tunnel, or
+   an outbound connector) is the operator's choice, and QuorumGit depends on no
+   particular provider; see §6 of the design. The approved OmniLink route, an
+   access-authenticated tunnel reached through a loopback-only forwarder on the
+   gateway host, is in [omnilink.md](omnilink.md).
 
 4. **Register the client.** For a gateway, register one upstream per agent,
    each with that agent's token as its credential, and grant each gateway

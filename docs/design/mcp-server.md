@@ -1,9 +1,16 @@
 # Design: the QuorumGit MCP server and OmniLink ACP integration (milestone 5)
 
-Status: **accepted** (owner decisions in §10). Milestones 5a (stdio), 5b
-(Streamable HTTP, [docs/deploy/mcp-http.md](../deploy/mcp-http.md)) and the
-repository side of 5c (OmniLink through a tunnel,
-[docs/deploy/omnilink.md](../deploy/omnilink.md)) are implemented.
+Status: **accepted** (owner decisions in §10).
+
+| Milestone | State |
+|---|---|
+| 5a — stdio server, tokens, pause | Implemented and merged (PR #45) |
+| 5b — Streamable HTTP listener ([docs/deploy/mcp-http.md](../deploy/mcp-http.md)) | Implemented and merged (PR #46) |
+| 5c — OmniLink ACP integration ([docs/deploy/omnilink.md](../deploy/omnilink.md)) | Route approved (§10.4) and documented. **Not deployed, and not production-validated:** the acceptance tests in `omnilink.md` §5 have not been run. 5c needs no QuorumGit code change. |
+
+PR #47 documented an earlier 5c route (a tunnel whose public name admitted only
+the gateway's address). It is superseded by the Access-authenticated forwarder
+in §10.4.
 Builds on: [conversation-rooms.md](conversation-rooms.md) (rooms, adapters,
 dispatcher; PRs #38–#42).
 
@@ -60,12 +67,15 @@ When the gateway cannot reach the agent host, a route must be added (§6, §10).
 ## 3. Architecture
 
 ```
-ChatGPT ─┐                      OmniLink ACP (gateway host)
+ChatGPT ─┐                      OmniLink ACP (gateway host; the only MCP gateway)
 Claude  ─┼─ OAuth, principal ─▶ grants per principal per tool
-CLIs    ─┘                      upstream qg-<agent>: https + that agent's token
-                                         │  (HTTPS through a tunnel, §10.4)
+CLIs    ─┘                      upstream qg-<agent>: loopback URL + that agent's token
+                                         │
                                          ▼
-            agent host: quorumgit mcp serve --http 127.0.0.1:8765  (behind TLS)
+                        deployment route (§6; the approved one is in §10.4)
+                                         │
+                                         ▼
+            agent host: quorumgit mcp serve --http 127.0.0.1:8765  (loopback only)
                         token → one QuorumGit agent → room tools
                                          │
                                          ▼
@@ -188,19 +198,25 @@ needed). Security:
   missing/unknown/revoked → `401`. Tokens are compared by hash.
 - **Origin and Host validation** (the MCP specification's DNS-rebinding
   protection); request size limits; no CORS.
-- **A route from the gateway to the agent host, over TLS.** OmniLink accepts
-  plain `http` only to loopback, and the gateway may have no route to the agent
-  host at all. The options, all leaving QuorumGit's side unchanged (it listens
-  on the agent host's loopback and checks a token on every request):
+- **A route from the gateway to the agent host.** OmniLink accepts plain
+  `http` only to loopback, and the gateway may have no route to the agent host
+  at all. The route is deployment infrastructure, not part of QuorumGit:
+  QuorumGit has no dependency on any network or tunnel provider, and every
+  option leaves its side unchanged (it listens on the agent host's loopback and
+  checks a token on every request). The options considered:
 
   | Option | How | Exposure | Change needed |
   |---|---|---|---|
   | A. Shared private network | Put both hosts on one private overlay network (for example a WireGuard-based mesh); a TLS-terminating proxy on the agent host forwards to the loopback listener; the OmniLink upstream URL is the agent host's private HTTPS name, its address approved in `allow_private` | Private: only network members can connect; nothing new is public | The overlay network on the gateway host (an operator infrastructure change); optionally an ACL allowing only gateway → agent host on that port |
-  | **B. Publish the listener through a tunnel (chosen, §10.4)** | A tunnel client on the agent host publishes a hostname for the listener; OmniLink connects to that public HTTPS name | Public name, restricted at the edge to the gateway's address (required, §10.4), with the bearer token checked behind it | Tunnel client, a DNS route, an access policy |
+  | B. Publish the listener through a tunnel | A tunnel client on the agent host publishes a hostname for the listener; OmniLink connects to that public HTTPS name | Public endpoint, protected by the bearer token and an edge access policy | Tunnel client, a DNS route, an access policy |
+  | **B′. Tunnel behind an authenticating forwarder (approved, §10.4)** | As B, but the edge admits only a dedicated service credential (default deny), and a loopback-only forwarder on the gateway host presents it; OmniLink's upstream is that loopback forwarder | Public name, but every request without the service credential is refused at the edge; nothing listens on a non-loopback address on either host | Tunnel client on the agent host, forwarder on the gateway host, an edge access policy; no OmniLink code change |
   | C. Outbound connector | The agent host dials out to the gateway and carries MCP requests back | Private, no inbound route | New connector code on both sides — the most work; ContextBridge itself is not reused as a tunnel |
 
-  Option A was the initial recommendation; the owner chose B for 5c, with an
-  edge rule admitting only the gateway's address made **required** (§10.4).
+  History: this table first recommended A. PR #47 then documented B with an
+  edge rule admitting only the gateway's address. Both are superseded by B′,
+  the approved route (§10.4). The deployment uses Cloudflare Tunnel and
+  Cloudflare Access for B′; that is an operator choice, not a QuorumGit
+  requirement.
 
   QuorumGit cannot run beside OmniLink on the gateway host instead: its SQLite
   store and the dispatcher must live where the agents' CLI logins are.
@@ -246,8 +262,7 @@ needed). Security:
   MCP client takes a manual seat alongside a dispatcher seat.
 - **5b — HTTP transport:** Streamable HTTP listener with the protections in §6,
   a systemd user unit like the dispatcher's, tests.
-- **5c — OmniLink integration:** the chosen route (§6; option A changes the
-  gateway host's network, an owner action), per-agent upstream registration
+- **5c — OmniLink integration:** the approved route (§6 option B′, §10.4), per-agent upstream registration
   (configuration example in this repository's docs; the OmniLink configuration
   change itself is an operator action), TLS path, grants per principal, and a
   live acceptance: **ChatGPT and Claude, each as their own OmniLink principal,
