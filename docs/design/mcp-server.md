@@ -6,11 +6,12 @@ Status: **accepted** (owner decisions in §10).
 |---|---|
 | 5a — stdio server, tokens, pause | Implemented and merged (PR #45) |
 | 5b — Streamable HTTP listener ([docs/deploy/mcp-http.md](../deploy/mcp-http.md)) | Implemented and merged (PR #46) |
-| 5c — OmniLink ACP integration ([docs/deploy/omnilink.md](../deploy/omnilink.md)) | Route approved (§10.4) and documented. **Not deployed, and not production-validated:** the acceptance tests in `omnilink.md` §5 have not been run. 5c needs no QuorumGit code change. |
+| 5c — OmniLink ACP integration ([docs/deploy/omnilink.md](../deploy/omnilink.md)) | Route approved (§10.4) and documented (PR #48). **Not yet deployed or production-validated:** no result of the acceptance tests in `omnilink.md` §5 is recorded. 5c needs no QuorumGit code change. |
 
 PR #47 documented an earlier 5c route (a tunnel whose public name admitted only
 the gateway's address). It is superseded by the Access-authenticated forwarder
 in §10.4.
+
 Builds on: [conversation-rooms.md](conversation-rooms.md) (rooms, adapters,
 dispatcher; PRs #38–#42).
 
