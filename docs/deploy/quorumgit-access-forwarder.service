@@ -1,0 +1,31 @@
+# systemd system unit for the gateway host: a loopback-only forwarder that
+# carries OmniLink's QuorumGit upstream traffic through Cloudflare Access to the
+# agent host's tunnel. See docs/deploy/omnilink.md.
+# Install as /etc/systemd/system/quorumgit-access-forwarder.service, set User=
+# to the gateway's service account, then
+#   systemctl daemon-reload && systemctl enable --now quorumgit-access-forwarder
+
+[Unit]
+Description=Access forwarder for OmniLink's QuorumGit upstreams (127.0.0.1:9100)
+Documentation=https://github.com/Deep-Sixed/QuorumGit/blob/main/docs/deploy/omnilink.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<gateway-service-account>
+# TUNNEL_SERVICE_HOSTNAME, TUNNEL_SERVICE_TOKEN_ID and TUNNEL_SERVICE_TOKEN_SECRET
+# come from this file (mode 0600, owned by the service account), so neither the
+# host name nor the service token appears on the command line or in this unit.
+EnvironmentFile=/etc/omnilink/secrets/qg-forwarder.env
+# Loopback only: nothing but processes on this host can use the forwarder.
+ExecStart=/usr/local/bin/cloudflared access tcp --url 127.0.0.1:9100
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

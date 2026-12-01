@@ -260,10 +260,16 @@ needed). Security:
 3. **Governance tools** (claims, checkpoints, approvals, votes, handoffs): a
    separate milestone, after room communication is operational. They are not
    exposed by milestones 5a–5c.
-4. **Route (decided for 5c):** option B, the agent host publishes the
-   listener through a tunnel. An edge rule admitting only the gateway's
-   address is **required**, so OmniLink is the only way in; the per-agent token
-   is still checked on every request behind it.
+4. **Route (decided for 5c):** the agent host publishes the listener through
+   a tunnel whose host name is protected by an Access application with a single
+   Service Auth policy (one dedicated service token, default deny). On the
+   gateway host, a loopback-only `cloudflared access tcp` forwarder presents
+   that service token, so OmniLink reaches QuorumGit as a loopback upstream and
+   stays the only MCP gateway. No WARP or Tailscale on the gateway host; the
+   per-agent QuorumGit token is still checked on every request. The transport
+   (TCP over WebSocket) must pass the acceptance tests, including interruption,
+   reconnection and restarts, before it is called production-ready. A
+   Cloudflare MCP server portal is not part of this design.
    Setup: [docs/deploy/omnilink.md](../deploy/omnilink.md).
 5. **Identity (decided for 5c):** one OmniLink upstream per QuorumGit agent
    token, with no OmniLink code change. Generic per-principal upstream
