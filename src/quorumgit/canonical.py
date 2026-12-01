@@ -5,7 +5,7 @@ goes through this single implementation so hashes are reproducible across
 processes and time.
 
 Conforms to RFC 8785 (JSON Canonicalization Scheme) under a restricted
-profile: strings, booleans, null, integers within +/-(2**53-1), arrays, and
+profile: strings (without lone surrogates), booleans, null, integers within +/-(2**53-1), arrays, and
 objects with string keys. The implementation is self-contained rather than
 imported from a shared package: QuorumGit is independently distributable, and
 a dependency for ~40 lines costs more than it saves. Conformance is proved
@@ -51,9 +51,24 @@ def _utf16_order(key: str) -> bytes:
     return key.encode("utf-16-be")
 
 
+def _check_text(text: str, path: str, what: str) -> None:
+    """JSON text is Unicode scalar values; a lone surrogate has no UTF-8 form."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CanonicalError(
+            f"{path}: {what} contains a lone surrogate "
+            f"(U+{ord(text[exc.start]):04X}), which is not valid Unicode text"
+        ) from None
+
+
 def _prepare(value: Any, path: str = "$") -> Any:
     """Validate against the profile and impose JCS member order."""
-    if value is None or isinstance(value, (str, bool)):
+    if isinstance(value, str):
+        _check_text(value, path, "string")
+        return value
+
+    if value is None or isinstance(value, bool):
         return value  # bool first: it is an int subclass
 
     if isinstance(value, int):
@@ -82,6 +97,7 @@ def _prepare(value: Any, path: str = "$") -> Any:
                     f"{path}: object keys must be strings, got "
                     f"{type(key).__name__} ({key!r})"
                 )
+            _check_text(key, path, "object key")  # _utf16_order would raise
         return {k: _prepare(value[k], f"{path}.{k}") for k in sorted(value, key=_utf16_order)}
 
     raise CanonicalError(f"{path}: unsupported type {type(value).__name__}")

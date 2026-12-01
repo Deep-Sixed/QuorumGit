@@ -72,6 +72,9 @@ def test_accept_vector_matches_committed_form(vector):
         pytest.param({"x": float("inf")}, id="infinity"),
         pytest.param({"x": b"bytes"}, id="unsupported_type"),
         pytest.param({"x": [{"y": 0.1}]}, id="nested_float"),
+        pytest.param({"\ud800": 1}, id="lone_surrogate_key"),
+        pytest.param({"x": "a\udfffb"}, id="lone_surrogate_value"),
+        pytest.param({"x": [{"y": "\ud83d"}]}, id="nested_lone_surrogate"),
     ],
 )
 def test_out_of_profile_payload_is_refused(payload):
@@ -143,6 +146,16 @@ def test_only_divergent_collation_case_changes_the_hash():
 def test_operation_hash_reports_out_of_profile_as_gate_error():
     with pytest.raises(gate.GateError, match="cannot be hashed reproducibly"):
         gate.operation_hash({"type": "t", "repository": "r", "ratio": 0.5})
+
+
+def test_lone_surrogate_from_cli_json_is_a_gate_error():
+    """json.loads accepts \\ud800 escapes; the gate must refuse, not crash."""
+    for text in (
+        '{"type":"t","repository":"r","\\ud800":1}',
+        '{"type":"t","repository":"r","a":"\\ud800"}',
+    ):
+        with pytest.raises(gate.GateError, match="lone surrogate"):
+            gate.operation_hash(json.loads(text))
 
 
 def test_out_of_profile_approval_request_is_refused_and_records_nothing(
