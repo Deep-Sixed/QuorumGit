@@ -324,6 +324,22 @@ Guarantees, enforced by the database rather than by callers: the transcript is a
 
 In this version turns are submitted with `room reply`. An optional dispatcher that invokes agent CLIs automatically is the next milestone of the design.
 
+## Agent adapters
+
+Conversation rooms (see [docs/design/conversation-rooms.md](docs/design/conversation-rooms.md)) invoke agents through their own command-line programs, under the logins those programs already have — no API key is required. QuorumGit contains no agent-specific code: one generic adapter runs whatever an **adapter profile** declares.
+
+A profile is a TOML file in `$QUORUMGIT_DATA_DIR/adapters/<name>.toml` that states the program's absolute path, its arguments for a new and a resumed session, a mandatory timeout, environment variables to remove or set, and where the reply and the session id appear in its output (a JSON object, JSON-lines events, or an output file). Commented, validated examples for two agent CLIs are in [docs/adapters/](docs/adapters/).
+
+```bash
+quorumgit adapter list            # installed profiles
+quorumgit adapter check codex     # validate one and show exactly what it would run (never runs it)
+```
+
+- **Profiles are trusted operator configuration.** A room seat names a profile and nothing else, so an agent cannot change its own command, sandbox flags, environment, or credentials. On POSIX systems QuorumGit refuses a profile, or a profiles directory, that other users can write to or that the invoking user does not own (`chmod 644` the file, `755` the directory). Never put a credential in a profile; `adapter check` flags variables that look like one.
+- **Strict format.** Unknown keys, relative executables, unknown `{placeholders}`, and a missing timeout are errors. Arguments are passed as a list — never through a shell — and the prompt goes to standard input.
+- **Bounded runs.** Each invocation runs in its own process group; on timeout the whole group is terminated and reaped, so nothing the agent started keeps running.
+- **Instruction isolation.** Rooms carry their own instructions. The examples disable each CLI's global instruction files, using settings verified to work (one CLI needs a dedicated home directory holding only a link to its login file; its example explains how).
+
 ## Command reference
 
 | Command | Purpose |
@@ -364,6 +380,8 @@ In this version turns are submitted with `room reply`. An optional dispatcher th
 | `quorumgit room requeue <name>` | Re-queue an `uncertain` turn after checking it (owner or operator) |
 | `quorumgit room close <name>` | Close a room (owner or operator) |
 | `quorumgit room allow-creator <agent> [--remove]` | Authorize a non-operator agent to create rooms (operator only) |
+| `quorumgit adapter list` | List installed adapter profiles |
+| `quorumgit adapter check <profile>` | Validate a profile and print the exact command lines it would run (does not run them) |
 
 `repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
 

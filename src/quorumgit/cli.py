@@ -12,6 +12,7 @@ import sys
 
 from . import (
     __version__,
+    adapters,
     audit,
     config,
     gate,
@@ -712,6 +713,38 @@ def cmd_hook_reference_transaction(args, cfg) -> int:
 # -------------------------------------------------------------------- audit
 
 
+def cmd_adapter_list(args, cfg) -> int:
+    print(f"profiles directory: {adapters.profiles_dir(cfg)}")
+    for name in adapters.list_profiles(cfg):
+        print(name)
+    return 0
+
+
+def cmd_adapter_check(args, cfg) -> int:
+    """Validate an installed profile and show what it would run. Never runs it."""
+    profile = adapters.load_profile(cfg, args.name)
+    workdir = cfg.data_dir / "rooms" / "<room>"
+    out_file = cfg.data_dir / "<scratch>" / "reply.txt"
+    out = out_file if profile.result.source == "out_file" else None
+    print(f"profile {profile.name}: {profile.source_path}")
+    print(f"  timeout: {profile.timeout_seconds}s")
+    print("  new session: " + json.dumps(adapters.build_argv(
+        profile, workdir=workdir, session=None, out_file=out)))
+    if profile.resume_args is not None:
+        print("  resume:      " + json.dumps(adapters.build_argv(
+            profile, workdir=workdir, session="<session>", out_file=out)))
+    else:
+        print("  resume:      (not supported; every turn starts a new session)")
+    print(f"  env unset: {list(profile.env_unset)}  env set: {sorted(profile.env_set)}")
+    print(f"  reply from: {profile.result.source}"
+          + (f" {profile.result.path}" if profile.result.path else ""))
+    problems = adapters.check(profile)
+    for problem in problems:
+        print(f"  PROBLEM: {problem}")
+    print("  ok" if not problems else f"  {len(problems)} problem(s)")
+    return 0 if not problems else 1
+
+
 def cmd_audit(args, cfg) -> int:
     with store.session(cfg) as conn:
         for event in audit.events(conn, entity=args.entity,
@@ -921,6 +954,11 @@ def build_parser() -> argparse.ArgumentParser:
     ), parent=agent)
     add("list", cmd_agent_list, parent=agent)
 
+    adapter = sub.add_parser("adapter").add_subparsers(dest="sub", required=True)
+    add("list", cmd_adapter_list, parent=adapter)
+    add("check", cmd_adapter_check,
+        lambda sp: sp.add_argument("name"), parent=adapter)
+
     task = sub.add_parser("task").add_subparsers(dest="sub", required=True)
     add("add", cmd_task_add, lambda sp: (
         sp.add_argument("--repo", required=True),
@@ -1111,6 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
         handoff.HandoffError,
         rooms.RoomError,
         config.ConfigError,
+        adapters.AdapterError,
         git_objects.GitObjectError,
     ) as exc:
         print(f"[quorumgit] ERROR: {exc}", file=sys.stderr)
