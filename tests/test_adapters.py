@@ -203,6 +203,23 @@ def test_timeout_kills_the_whole_process_tree(cfg, workdir, tmp_path):
     assert not _alive(grandchild), "a descendant of a timed-out run survived"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups are POSIX-only")
+def test_kill_group_treats_eperm_from_an_exited_group_as_gone(monkeypatch):
+    """macOS answers EPERM, not ESRCH, when signalling a group whose remaining
+    members have all exited but are not yet reaped. That must not escape from
+    kill_group: the timeout and interrupt paths call it while a turn is ending,
+    and the leader must still be reaped."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    proc.wait()
+
+    def zombie_group(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(adapters.os, "killpg", zombie_group)
+    adapters.kill_group(proc)  # must not raise
+    assert proc.returncode is not None
+
+
 def test_scratch_directory_is_removed(cfg, workdir, tmp_path, monkeypatch):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setenv("TEMP", str(tmp_path))
