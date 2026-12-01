@@ -454,9 +454,13 @@ def kill_group(proc: subprocess.Popen) -> None:
             capture_output=True, check=False,
         )
     else:
+        # The group is one this process created (start_new_session), so EPERM
+        # cannot mean "someone else's": macOS returns it, instead of ESRCH, for
+        # a group whose remaining members have all exited but are not yet
+        # reaped. Either way there is nothing left that can run.
         try:
             os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         try:
             proc.wait(timeout=KILL_GRACE_SECONDS)
@@ -464,7 +468,7 @@ def kill_group(proc: subprocess.Popen) -> None:
             pass
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
     proc.wait()
 
