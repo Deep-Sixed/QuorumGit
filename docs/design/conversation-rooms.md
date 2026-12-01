@@ -1,7 +1,23 @@
 # Design: conversation rooms and the autonomous dispatcher
 
-Status: **proposal, for review before any implementation.**
-Scope: QuorumGit `main` at `07f4843` (SQLite store, migrations through `011`).
+Status: this document was written as the pre-implementation proposal against
+`main` at `07f4843` (migrations through `011`) and is kept as the design
+record. Against its milestones (§12):
+
+| Milestone | State |
+|---|---|
+| 1 — store and room CLI (`012_rooms.sql`) | Implemented and merged (PR #39; this design, PR #38) |
+| 2 — generic adapter and example profiles | Implemented and merged (PR #40) |
+| 3 — dispatcher (`013_dispatcher.sql`) | Implemented and merged (PR #41) |
+| 4 — dispatcher as a service: systemd unit, clean stops, `dispatch --status`, `adapter probe` | Implemented and merged (PR #42); no live-acceptance result is recorded in this repository |
+| 5 — MCP server (`014_mcp.sql`) | Implemented and merged (PRs #45–#46); OmniLink deployment is approved but not deployed or validated — see [mcp-server.md](mcp-server.md) |
+| 6 — A2A / REST | Not implemented |
+| 7 — work rooms | Not implemented |
+
+Where this proposal differs from the shipped behavior, the current references
+are the [README](../../README.md), the example profiles in
+[docs/adapters/](../adapters/), and the MCP design in
+[mcp-server.md](mcp-server.md).
 
 ## 1. Goal
 
@@ -36,8 +52,8 @@ throwaway script into a supported part of QuorumGit.
 
 ## 2. Changes to stated v1 non-goals
 
-The README currently lists "No daemon" and "No MCP server" as v1 non-goals.
-This design changes both, deliberately and narrowly:
+At the time of this proposal the README listed "No daemon" and "No MCP server"
+as v1 non-goals. This design changes both, deliberately and narrowly:
 
 - **The governance core stays daemon-free.** Every existing command remains a
   short-lived transaction. Nothing in claims, leases, approvals, hooks or audit
@@ -255,7 +271,10 @@ TOML files the deployment supplies (default directory
 changes its flags or output, the fix is a profile edit, not a QuorumGit
 release.
 
-A profile declares:
+A profile declares (this sketch predates implementation; the shipped key names
+differ — `new_session_args`, `[env] unset`, `[result] path` / `error_path` — and
+the commented profiles in [docs/adapters/](../adapters/) are the authoritative
+format):
 
 ```toml
 # adapters/<name>.toml  (supplied by the deployment, not by src/)
@@ -317,7 +336,9 @@ Operational requirements, from what the proof of concept hit:
 
 ## 9. Interfaces
 
-**CLI (first):**
+**CLI (first).** Proposed surface; the shipped commands are in the README's
+command reference (there is no `room show --follow`; `room reply`, `room pause`,
+`room resume`, `room alerts`, `room ack` and `room allow-creator` were added):
 
 ```
 quorumgit room create <name> --topic <text> --seat <agent>:<profile> ... [--max-turns N]
@@ -333,13 +354,15 @@ Creating a room requires an operator or an agent an operator has authorized
 (§13, decision 2). Posting, re-queuing and closing require the room owner or an
 operator.
 
-**MCP (later):** a stdio server exposing the same functions —
-`room_create`, `room_post`, `room_show`, `room_list`, `room_close` — so an
-agent can open a conversation with its peers. No MCP tool can approve, vote, or
-consume an approval.
+**MCP (milestone 5, implemented):** a server over the same functions, so an
+agent can take part in a conversation with its peers. The shipped tool set
+differs from this proposal (there is no `room_post` tool; `room_create` takes
+the opening message): see [mcp-server.md](mcp-server.md) §5. No MCP tool can
+approve, vote, or consume an approval.
 
 **A2A / REST (later):** served behind OmniLink ACP, which owns authentication,
-identity and routing. QuorumGit does not listen on a network socket itself.
+identity and routing. QuorumGit's only network listener is the optional
+loopback-only MCP HTTP server (`quorumgit mcp serve --http`).
 
 ## 10. Governance integration
 

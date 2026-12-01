@@ -100,6 +100,9 @@ below verify this; they do not assume it.
    ```bash
    umask 077
    echo 'QUORUMGIT_MCP_ALLOW_HOSTS=127.0.0.1:9100' > ~/.config/quorumgit/mcp.env
+   mkdir -p ~/.config/systemd/user
+   cp docs/deploy/quorumgit-mcp.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
    systemctl --user enable --now quorumgit-mcp
    ```
 

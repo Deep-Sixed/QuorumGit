@@ -13,7 +13,7 @@ systems, `loginctl enable-linger`.
 ```bash
 uv tool install --editable /path/to/QuorumGit      # provides ~/.local/bin/quorumgit
 quorumgit init                                     # creates ~/.quorumgit/quorumgit.db
-quorumgit agent add owner && quorumgit agent role owner operator --agent owner
+quorumgit agent add owner --role operator           # the first operator needs no sponsor
 ```
 
 Register one QuorumGit agent per seat you intend to use (for example

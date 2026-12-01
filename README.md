@@ -66,7 +66,7 @@ contract: ok
 
 `init` creates the state directory, applies migrations, and verifies the runtime contract: required migrations, tables, and governance triggers, foreign keys on, WAL journal mode, and **every schema object the governance rules depend on**. The expected schema is derived by replaying the bundled migrations in memory, so a store whose triggers or unique indexes are missing or altered — or that carries extra indexes or triggers, or was migrated by a newer version — fails the contract instead of silently losing an invariant. Every command runs this check. It is idempotent — re-run it any time.
 
-`quorumgit status` shows the store path, contract state, and row counts. If the store is missing or incomplete, every command exits non-zero: there is **one storage backend and no fallback**, by design.
+`quorumgit status` shows the store location (`uri:`), contract state, and row counts. If the store is missing or incomplete, every command exits non-zero: there is **one storage backend and no fallback**, by design.
 
 ## Quick start (five minutes)
 
@@ -368,7 +368,7 @@ Identity comes from the token, never from a tool argument: an operator issues on
 | `room_create` | operators, and agents an operator authorized with `room allow-creator` |
 | `room_close`, `room_pause`, `room_resume` | operators only |
 
-The same tools are served over **Streamable HTTP** with `quorumgit mcp serve --http 127.0.0.1:<port>`, for MCP clients that connect over a network, such as a gateway. That listener binds to loopback only, takes each request's identity from its own `Authorization: Bearer` token (so one listener serves many agents), checks `Host` and `Origin` against DNS rebinding, and limits request size. Remote clients reach it through a TLS-terminating proxy; setup, the systemd unit and the exact checks are in [docs/deploy/mcp-http.md](docs/deploy/mcp-http.md). Connecting it to an OmniLink ACP gateway, one upstream per agent through a tunnel, is in [docs/deploy/omnilink.md](docs/deploy/omnilink.md).
+The same tools are served over **Streamable HTTP** with `quorumgit mcp serve --http 127.0.0.1:<port>`, for MCP clients that connect over a network, such as a gateway. That listener binds to loopback only, takes each request's identity from its own `Authorization: Bearer` token (so one listener serves many agents), checks `Host` and `Origin` against DNS rebinding, and limits request size. Remote clients reach it only through a route the operator provides, such as a TLS-terminating proxy or a tunnel; QuorumGit depends on no particular network or tunnel provider. Setup, the systemd unit and the exact checks are in [docs/deploy/mcp-http.md](docs/deploy/mcp-http.md). Connecting it to an OmniLink ACP gateway — one upstream per agent, through an access-authenticated tunnel and a loopback-only forwarder on the gateway host — is in [docs/deploy/omnilink.md](docs/deploy/omnilink.md); that route is approved and documented but not yet deployed or acceptance-tested.
 
 Over MCP, authorization is strict: the CLI's bootstrap mode never applies, a room the caller may not see is reported exactly like a missing one, and every call — refused or not — is audited as `mcp.call`. Nothing reachable through MCP issues tokens, changes roles, authorizes room creators, or touches approvals, so an agent cannot raise its own permissions through it. Governance commands are not exposed over MCP.
 
@@ -392,6 +392,7 @@ quorumgit adapter check codex     # validate one and show exactly what it would 
 
 | Command | Purpose |
 |---|---|
+| `quorumgit --version` | Print the installed version |
 | `quorumgit init` | Start/provision the store (idempotent) |
 | `quorumgit status` | Store health, contract check, row counts |
 | `quorumgit doctor [--repair]` | Detect and conservatively reconcile managed-worktree drift and stuck ref updates |
@@ -461,7 +462,7 @@ Repairs use ordinary non-forced `git worktree remove`, so dirty worktrees are re
 | `QUORUMGIT_DATA_DIR` | State root: `quorumgit.db` and managed worktrees | `~/.quorumgit` |
 | `QUORUMGIT_AGENT` | Agent identity for CLI commands and governed pushes | unset |
 | `QUORUMGIT_MCP_TOKEN` | The token `quorumgit mcp serve` acts with; set by the MCP client's configuration, never on the command line | unset |
-| `QUORUMGIT_MCP_ALLOW_HOSTS` | Extra `Host` names (comma-separated) `mcp serve --http` accepts, such as a proxy's or tunnel's public name; keeps that name out of unit files | unset |
+| `QUORUMGIT_MCP_ALLOW_HOSTS` | Extra `Host` names (comma-separated) `mcp serve --http` accepts, such as a proxy's public name or a forwarder's `host:port`; keeps it out of unit files | unset |
 
 There is deliberately no external-database option and no connection-string configuration: QuorumGit owns one local database file and fails loudly when it is missing or fails its contract check.
 
@@ -498,7 +499,7 @@ python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e '.[dev]'
 python -m pytest tests/ -q
-ruff check src tests
+ruff check
 pyright
 ```
 
