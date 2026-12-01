@@ -47,6 +47,7 @@ UPGRADE_MIGRATIONS = [
     "010_protected_ref_names.sql",
     "011_quorum_consumer_separation.sql",
     "012_rooms.sql",
+    "013_dispatcher.sql",
 ]
 
 

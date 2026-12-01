@@ -323,3 +323,28 @@ def test_cli_adapter_list_and_check(cfg):
     assert checked.stdout.rstrip().endswith("ok")
     missing = cli("adapter", "check", "absent")
     assert missing.returncode == 1 and "not found" in missing.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_kill_process_group_tolerates_eperm_for_a_zombie_group(monkeypatch):
+    """macOS answers EPERM for a group of unreaped zombies; that means gone."""
+    import signal
+    calls = []
+
+    def fake_killpg(pgid, sig):
+        calls.append(sig)
+        if sig == 0:
+            raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    assert adapters.kill_process_group(12345) is True
+    assert calls == [signal.SIGTERM, 0]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
+def test_kill_process_group_reports_a_group_it_may_not_signal(monkeypatch):
+    def fake_killpg(pgid, sig):
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", fake_killpg)
+    assert adapters.kill_process_group(12345) is False

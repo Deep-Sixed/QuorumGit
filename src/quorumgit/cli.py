@@ -15,6 +15,7 @@ from . import (
     adapters,
     audit,
     config,
+    dispatcher,
     gate,
     git_objects,
     handoff,
@@ -776,6 +777,8 @@ def cmd_room_create(args, cfg) -> int:
             conn, args.name, args.topic, owner=_agent(args, cfg),
             seats=[_seat(s) for s in args.seat], max_turns=args.max_turns,
             min_turns=args.min_turns, max_attempts=args.max_attempts,
+            deadline_seconds=(args.deadline_minutes * 60
+                              if args.deadline_minutes else None),
         )
         conn.commit()
     print(f"room {room['name']} created: {len(args.seat)} seats, "
@@ -854,6 +857,46 @@ def cmd_room_allow_creator(args, cfg) -> int:
         conn.commit()
     verb = "may no longer" if args.remove else "may now"
     print(f"agent {args.name} {verb} create rooms")
+    return 0
+
+
+def cmd_room_alerts(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        found = rooms.alerts(conn, include_acknowledged=args.all)
+    for alert in found:
+        state = (f"acknowledged by {alert['acknowledged_by']}"
+                 if alert["acknowledged_at"] else "OPEN")
+        detail = alert["detail"]
+        why = detail.get("error") or detail.get("reason") or ""
+        print(f"{alert['id']}\t{alert['room']}\t{alert['kind']}\t{state}"
+              + (f"\t{why[:120]}" if why else ""))
+    if not found:
+        print("no open alerts" if not args.all else "no alerts")
+    return 0
+
+
+def cmd_room_ack(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        rooms.acknowledge_alert(conn, args.alert_id, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"alert {args.alert_id} acknowledged")
+    return 0
+
+
+def cmd_dispatch(args, cfg) -> int:
+    def log(message: str) -> None:
+        print(f"[dispatch] {message}", flush=True)
+
+    worker = dispatcher.Dispatcher(cfg, log=log)
+    log(f"holder {worker.holder}; "
+        + ("draining pending turns" if args.once else "polling; Ctrl-C to stop"))
+    try:
+        results = worker.run(once=args.once, room_name=args.room,
+                             poll_seconds=args.poll_seconds)
+    except KeyboardInterrupt:
+        log("stopped")
+        return 0
+    log(f"{len(results)} turn(s) handled")
     return 0
 
 
@@ -1088,6 +1131,14 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--entity-id", type=int),
         sp.add_argument("--limit", type=int, default=100),
     ))
+    add("dispatch", cmd_dispatch, lambda sp: (
+        sp.add_argument("--once", action="store_true",
+                        help="run pending turns until none remain, then exit"),
+        sp.add_argument("--room", help="only drive this room"),
+        sp.add_argument("--poll-seconds", type=float,
+                        default=dispatcher.DEFAULT_POLL_SECONDS),
+    ))
+
     room = sub.add_parser("room").add_subparsers(dest="sub", required=True)
     add("create", cmd_room_create, lambda sp: (
         sp.add_argument("name"),
@@ -1100,6 +1151,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--min-turns", type=int, default=rooms.DEFAULT_MIN_TURNS),
         sp.add_argument("--max-attempts", type=int,
                         default=rooms.DEFAULT_MAX_ATTEMPTS),
+        sp.add_argument("--deadline-minutes", type=int,
+                        help="close the room this long after creation"),
         sp.add_argument("--agent", help="room owner"),
     ), parent=room)
     add("post", cmd_room_post, lambda sp: (
@@ -1121,6 +1174,14 @@ def build_parser() -> argparse.ArgumentParser:
     add("list", cmd_room_list, parent=room)
     add("requeue", cmd_room_requeue, lambda sp: (
         sp.add_argument("name"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("alerts", cmd_room_alerts, lambda sp: (
+        sp.add_argument("--all", action="store_true",
+                        help="include acknowledged alerts"),
+    ), parent=room)
+    add("ack", cmd_room_ack, lambda sp: (
+        sp.add_argument("alert_id", type=int),
         sp.add_argument("--agent", help="room owner or an operator"),
     ), parent=room)
     add("allow-creator", cmd_room_allow_creator, lambda sp: (
@@ -1150,6 +1211,7 @@ def main(argv: list[str] | None = None) -> int:
         rooms.RoomError,
         config.ConfigError,
         adapters.AdapterError,
+        dispatcher.DispatcherError,
         git_objects.GitObjectError,
     ) as exc:
         print(f"[quorumgit] ERROR: {exc}", file=sys.stderr)

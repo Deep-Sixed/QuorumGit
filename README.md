@@ -60,7 +60,7 @@ Then initialize the store once:
 ```bash
 $ quorumgit init
 store: /home/you/.quorumgit/quorumgit.db
-migrations applied: ['001_core.sql', '002_approval_identities.sql', '004_approval_authority.sql', '005_content_governance.sql', '006_ref_updates.sql', '007_ref_update_scope_paths.sql', '008_operation_policies.sql', '009_approval_quorum.sql', '010_protected_ref_names.sql', '011_quorum_consumer_separation.sql', '012_rooms.sql']
+migrations applied: ['001_core.sql', '002_approval_identities.sql', '004_approval_authority.sql', '005_content_governance.sql', '006_ref_updates.sql', '007_ref_update_scope_paths.sql', '008_operation_policies.sql', '009_approval_quorum.sql', '010_protected_ref_names.sql', '011_quorum_consumer_separation.sql', '012_rooms.sql', '013_dispatcher.sql']
 contract: ok
 ```
 
@@ -322,7 +322,30 @@ Guarantees, enforced by the database rather than by callers: the transcript is a
 
 **A room authorizes nothing.** Its outcome is a record. Nothing in a room creates, votes on, or consumes an approval; if a conversation concludes that a protected operation should happen, it is requested through `approve request` and governed exactly as any other.
 
-In this version turns are submitted with `room reply`. An optional dispatcher that invokes agent CLIs automatically is the next milestone of the design.
+Turns can be submitted by hand with `room reply`, or run unattended by the dispatcher.
+
+### Running rooms unattended: the dispatcher
+
+```bash
+quorumgit room create db-choice --topic "Storage for the dispatcher" \
+    --seat agent-one:claude-code --seat agent-two:codex --max-turns 6 --deadline-minutes 30
+quorumgit room post db-choice "SQLite or PostgreSQL? Decide with reasons."
+quorumgit dispatch --once      # run every pending turn, then exit
+quorumgit dispatch             # or keep polling for new turns (Ctrl-C to stop)
+quorumgit room alerts          # rooms that need you
+```
+
+The dispatcher is QuorumGit's only long-running process, and nothing depends on it: if it is not running, rooms simply wait. For each turn it claims the delivery, renders the prompt from the store (a briefing on a participant's first turn, then only the messages it has not yet seen, each line prefixed `| ` and attributed by QuorumGit so text inside a message cannot pose as another speaker), runs the seat's [adapter profile](#agent-adapters) with no database transaction open, and accepts the reply only if the turn is still claimed under the same fence. Only one dispatcher runs at a time (it holds a renewable lease); on start it recovers turns a previous one left running — killing their recorded process group if it can still be theirs — and marks them `uncertain`.
+
+| Situation | What happens |
+|---|---|
+| An agent exceeds its profile's timeout | Its whole process group is killed; the turn becomes `uncertain`; an alert is raised. **Never retried automatically** — the agent may already have had effects. Check, then `room requeue`. |
+| An agent crashes or reports an error | Retried up to `--max-attempts` (a retry does not spend another turn), then the room fails with an alert. |
+| An agent's native session is gone | The session is forgotten and the turn is retried with a fresh briefing and an excerpt of the earlier conversation. |
+| The room is closed while an agent runs | The late reply is discarded, never recorded. |
+| `--deadline-minutes` passes | The room closes as `turn_limit` (reason `deadline`) before the next turn. |
+
+`room alerts` lists persistent alerts — `blocked`, `stalled`, `failed`, `uncertain` — and `room ack <id>` acknowledges one (owner or operator); alerts are never edited or deleted.
 
 ## Agent adapters
 
@@ -373,17 +396,19 @@ quorumgit adapter check codex     # validate one and show exactly what it would 
 | `quorumgit approve hash <json>` | Compute an operation's hash |
 | `quorumgit hook install --repo <name>` | Install the pre-receive and reference-transaction hooks (hub model) |
 | `quorumgit audit [--entity <e>] [--entity-id <id>] [--limit <n>]` | Read the audit trail |
-| `quorumgit room create <name> --topic <t> --seat <agent>[:<profile>]… [--max-turns <n>] [--min-turns <n>] [--max-attempts <n>]` | Create a conversation room; seats speak in the order given (owner: the acting agent) |
+| `quorumgit room create <name> --topic <t> --seat <agent>[:<profile>]… [--max-turns <n>] [--min-turns <n>] [--max-attempts <n>] [--deadline-minutes <m>]` | Create a conversation room; seats speak in the order given (owner: the acting agent) |
 | `quorumgit room post <name> <text\|->` | Post as the owner (or an operator); starts the room, or queues the next seat if it is idle |
 | `quorumgit room reply <name> <text\|->` | Submit the reply for the seated agent whose turn it is |
 | `quorumgit room show <name> [--json]` / `room list` | Read a room's transcript, seats, and next turn / list rooms |
 | `quorumgit room requeue <name>` | Re-queue an `uncertain` turn after checking it (owner or operator) |
 | `quorumgit room close <name>` | Close a room (owner or operator) |
+| `quorumgit dispatch [--once] [--room <name>] [--poll-seconds <s>]` | Run room turns unattended through adapter profiles (one dispatcher at a time) |
+| `quorumgit room alerts [--all]` / `room ack <alert-id>` | List rooms needing the owner / acknowledge an alert (owner or operator) |
 | `quorumgit room allow-creator <agent> [--remove]` | Authorize a non-operator agent to create rooms (operator only) |
 | `quorumgit adapter list` | List installed adapter profiles |
 | `quorumgit adapter check <profile>` | Validate a profile and print the exact command lines it would run (does not run them) |
 
-`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
+`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close/ack`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
 
 `quorumgit doctor` only checks worktree paths already recorded by QuorumGit. It reports:
 
@@ -409,7 +434,7 @@ There is deliberately no external-database option and no connection-string confi
 
 ## Design properties
 
-- **CLI-only, no daemon.** Every operation is a short-lived transaction. Lease expiry is computed from timestamps at read time. There is no scheduler, no cron, and nothing to keep alive: the store is a file.
+- **Governance is CLI-only, with no daemon.** Every governance operation is a short-lived transaction. Lease expiry is computed from timestamps at read time. There is no scheduler and no cron, and nothing in governance needs a process kept alive: the store is a file. The one optional long-running process, `quorumgit dispatch`, only runs conversation-room turns; nothing else depends on it.
 - **One store, fail-loud.** One SQLite file, no second backend, no degraded operation. If the store is missing or fails its contract check, commands exit non-zero and say why.
 - **Concurrency-safe where it counts.** Every governance write takes the database's single-writer reservation (`BEGIN IMMEDIATE`) before it reads, and pairs it with guarded conditional updates. Approval voting and consumption, takeover ownership transitions, and handoff resolution all serialize; races produce exactly one winner and an explicit error for the loser — verified by concurrent two-connection tests, not by inspection. Because the reservation covers the whole database rather than one row, it also closes the cross-task branch collision that per-task row locks did not.
 - **Verified continuation.** Checkpoint and handoff commits must exist in the registered repository (and be reachable from the claimed branch when it exists). The continuation contract survives restarts: every state change is committed to the database file, so claims, handoffs, and audit history are intact for the next process that opens it.
@@ -430,7 +455,7 @@ These are the correct trade-offs for preventing well-intentioned agents from col
 
 ## Non-goals (v1)
 
-No daemon. No network transport or multi-node consensus. No secondary storage backend of any kind. No automatic task assignment. No MCP server (a thin wrapper over this CLI is a natural later addition).
+No daemon for governance (the optional room dispatcher is the only long-running process). No network transport or multi-node consensus. No secondary storage backend of any kind. No automatic task assignment. No MCP server yet (planned for conversation rooms, as a thin wrapper over the same functions the CLI calls).
 
 ## Development
 

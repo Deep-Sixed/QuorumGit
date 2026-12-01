@@ -62,6 +62,8 @@ REQUIRED_TABLES = (
     "room_participants",
     "room_messages",
     "room_deliveries",
+    "dispatcher_leases",
+    "room_alerts",
 )
 
 # Engine-level governance rules. A store missing any of these would still
@@ -87,6 +89,8 @@ REQUIRED_TRIGGERS = (
     "room_deliveries_valid_transition",
     "room_deliveries_claim_advances_fence",
     "room_deliveries_no_delete",
+    "room_alerts_acknowledge_only",
+    "room_alerts_no_delete",
 )
 
 

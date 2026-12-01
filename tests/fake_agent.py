@@ -15,6 +15,11 @@ Reads the prompt from stdin and answers according to MODE:
   hang        sleeps far beyond any test timeout
   spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
   env         replies with which FAKE_* environment variables are present
+  talk        a room participant: saves each prompt to $FAKE_PROMPT_DIR as
+              <FAKE_NAME>-<n>.txt and answers its n-th call with the n-th entry
+              of $FAKE_STATUSES (comma-separated, last entry repeats):
+              CONTINUE / CONSENSUS / BLOCKED, or HANG, CRASH, LOST (fail a
+              resume as if the session were gone), NOSTATUS
 
 The reply always ends with a status line so callers can exercise the full
 room protocol.
@@ -84,6 +89,28 @@ def main() -> int:
         with open(args.pidfile, "w", encoding="utf-8") as fh:
             fh.write(str(child.pid))
         time.sleep(600)
+    elif args.mode == "talk":
+        name = os.environ["FAKE_NAME"]
+        folder = os.environ["FAKE_PROMPT_DIR"]
+        calls = len([f for f in os.listdir(folder) if f.startswith(f"{name}-")])
+        with open(os.path.join(folder, f"{name}-{calls + 1}.txt"), "w",
+                  encoding="utf-8") as fh:
+            fh.write(prompt)
+        statuses = os.environ.get("FAKE_STATUSES", "CONTINUE").split(",")
+        status = statuses[min(calls, len(statuses) - 1)]
+        if status == "HANG":
+            time.sleep(600)
+        if status == "CRASH":
+            print("fatal: simulated crash", file=sys.stderr)
+            return 3
+        if status == "LOST" and args.resume:
+            print(f"error: no session found with id {args.resume}", file=sys.stderr)
+            return 1
+        line = "" if status == "NOSTATUS" else f"\nSTATUS: {status}"
+        if status == "LOST":
+            line = "\nSTATUS: CONTINUE"
+        print(json.dumps({"result": f"{name} speaking, call {calls + 1}.{line}",
+                          "session_id": args.resume or f"{name}-session-{calls + 1}"}))
     elif args.mode == "env":
         present = sorted(k for k in os.environ if k.startswith("FAKE_"))
         print(json.dumps({"result": "env: " + ",".join(present) + "\nSTATUS: CONTINUE",

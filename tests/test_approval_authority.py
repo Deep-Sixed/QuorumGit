@@ -369,6 +369,7 @@ def test_upgrade_leaves_no_agent_with_authority(tmp_path):
         "010_protected_ref_names.sql",
         "011_quorum_consumer_separation.sql",
         "012_rooms.sql",
+        "013_dispatcher.sql",
     ]
     upgraded = store.connect(local)
     try:
