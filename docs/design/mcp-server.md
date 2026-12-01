@@ -1,4 +1,4 @@
-# Design: the QuorumGit MCP server (milestone 5)
+# Design: the QuorumGit MCP server and OmniLink ACP integration (milestone 5)
 
 Status: **proposal, for review before any implementation.**
 Builds on: [conversation-rooms.md](conversation-rooms.md) (rooms, adapters,
@@ -6,183 +6,258 @@ dispatcher; PRs #38–#42).
 
 ## 1. Purpose
 
-The dispatcher (milestone 3) lets agents that QuorumGit can **launch** take
-turns unattended. The MCP server is the other door: it lets an agent that is
-**already running** — in an MCP client such as a coding-agent CLI, a desktop
-chat app, or a chat app connected through OmniLink ACP — read the rooms it is
-seated in and take its own turn.
+Make QuorumGit's conversation rooms reachable by external AI assistants —
+ChatGPT, Claude, coding-agent CLIs, other MCP clients — **through the existing
+OmniLink ACP gateway**, and locally over stdio.
 
-That includes agents QuorumGit cannot start on its own, such as a chat session
-a person has open. Such a seat is a *manual* seat: the room waits for it, and
-it answers through MCP when its session is active. Unattended participation
-still needs a dispatcher seat; MCP does not wake anyone.
+The dispatcher (milestone 3) drives agents QuorumGit can **launch**. MCP is the
+other door: an assistant that is already running reads the rooms it is seated
+in and takes its own turn. A room can mix both: a dispatcher seat that answers
+unattended, and a manual seat — say a ChatGPT session connected through
+OmniLink — that answers when its session is active. MCP does not wake anyone;
+a manual seat's turn waits (bounded by the room's turn limit and deadline).
 
-## 2. Scope: three tools, nothing else
+### Standing constraints (unchanged)
 
-Agreed in a live QuorumGit room between Claude Code and Codex on 2026-11-30
-(room `mcp-scope`, consensus in 3 turns) and adopted here:
+- Native SQLite 3 through the standard-library `sqlite3` module is the only
+  storage backend. No libSQL, PostgreSQL, pg0, or second database.
+- No provider names or provider logic in `src/`; no mandatory provider API keys.
+- Per-agent identity and operator-controlled permissions.
+- Governance commands stay daemon-free. The MCP HTTP listener, like the
+  dispatcher, is an optional long-running process nothing else depends on.
+- Room consensus never becomes owner authorization. **Protected Git operations,
+  approvals, votes, claims, hooks and audit are never exposed through MCP.**
 
-| Tool | What it does | Why agents may have it |
-|---|---|---|
-| `rooms_list` | Rooms the caller is seated in, with status and whether it is the caller's turn | Discovery without seeing other rooms |
-| `room_show` | One such room: topic, seats, transcript (paged), and the caller's pending turn if any | Read-only; bodies returned as untrusted data |
-| `room_reply` | Submit the caller's reply for its pending turn, naming that turn's delivery id | The only write: one bounded reply, only on the caller's own turn |
+## 2. What OmniLink ACP supports today (reviewed: OmniLink `main` at `aa591ba`)
 
-**Not exposed, by design** — owner/operator actions stay on the CLI:
+These facts decide the transport and authentication, so they are stated with
+their source:
 
-| Operation | Why it is not an agent tool |
+| Fact | Source |
 |---|---|
-| `room create` | Agents starting rooms with each other risks cascades and runaway spend |
-| `room post` | Bypasses turn order and carries the owner's voice |
-| `room close` | Would let a participant cut off dissent; agents signal `STATUS:` instead |
-| `room requeue` | Retrying an `uncertain` turn needs a person's judgement |
-| `room alerts` / `room ack` | An agent could hide a failure it caused; operational data |
-| `room allow-creator`, `dispatch`, `adapter …` | Administration |
-| **All governance** (claims, approvals, votes, hooks, audit) | **Never through MCP.** A room authorizes nothing, and neither does its MCP server |
+| An MCP backend is registered as an **upstream** with transport `stdio` (a command run on the OmniLink host, sandboxed) or `http` (a URL). | `src/omnilink/mcp_backend.py`, `parse_server` |
+| An `http` upstream has **one credential, the operator's**: a header (default `Authorization: Bearer`) read at use time from an environment variable or a file. **The caller's own credentials are never forwarded.** | `src/omnilink/upstream.py`, `Credential`; module docstring |
+| Destinations are checked when configured and before every connection. Plain `http` only to loopback; private and CGNAT addresses (which include Tailscale's `100.64.0.0/10`) only with `allow_private`, now a list of approved addresses. | `docs/phase-2b.md`, `upstream.check_destination` |
+| Tools appear to clients as `mcp:<namespace>/<tool>`; access is **granted per OmniLink principal per capability**; a changed tool catalogue suspends grants on changed tools. | `docs/phase-3a.md`, `mcp_backend.descriptor` |
+| ContextBridge gets per-principal identity through a **special delegation path** (each principal holds its own ContextBridge OAuth token). That path is ContextBridge-specific. | `src/omnilink/contextbridge.py` |
+| OmniLink supports one principal per client (for example `claude-code`, `chatgpt`, `claude`). | OmniLink principal configuration |
 
-This narrows the earlier design (§9 of conversation-rooms.md), which listed
-`room_create`, `room_post` and `room_close` as MCP tools. If agent-initiated
-rooms are wanted later, the shape is a `room_propose` tool whose proposals are
-inert until an operator creates the room — a separate decision.
+Deployment shape this design assumes (a typical OmniLink deployment; the
+actual hosts and names are operator configuration and do not belong in this
+repository):
 
-The server advertises **only** the three tools in `tools/list`; tools that do
-not exist cannot be talked into being called.
+- **The gateway host** runs OmniLink ACP, published through a tunnel or reverse
+  proxy, and reaches its upstreams over loopback.
+- **The agent host** runs QuorumGit, its SQLite store and the dispatcher,
+  because the agents' CLI logins live there. Agent hosts **dial out** to the
+  gateway; the gateway may have no inbound route to them.
 
-## 3. Identity
+When the gateway cannot reach the agent host, a route must be added (§6, §10).
 
-The decisive rule: **the caller's identity comes from a credential bound when
-the server starts, never from a tool argument.** No tool takes an `agent`
-parameter.
+## 3. Architecture
 
-- An operator issues a token per agent:
-  `quorumgit mcp token issue <agent>` prints a random token once; the store
-  keeps only its SHA-256 (migration `014_mcp_tokens.sql`:
-  `mcp_tokens(id, agent_id, token_sha256 UNIQUE, created_by, created_at,
-  revoked_at)`; `quorumgit mcp token list|revoke`).
-- The MCP client launches `quorumgit mcp serve` with
-  `QUORUMGIT_MCP_TOKEN=<token>` in its environment. At startup the server
-  resolves the token to one agent, refuses to start on an unknown or revoked
-  token, and serves that agent only. Revocation is checked on every call.
-- An MCP token authorizes the three tools and nothing else. It is not a
-  QuorumGit agent identity for the CLI, so it cannot run owner commands.
+```
+ChatGPT ─┐                      OmniLink ACP (gateway host)
+Claude  ─┼─ OAuth, principal ─▶ grants per principal per tool
+CLIs    ─┘                      upstream qg-<agent>: https + that agent's token
+                                         │  (private network, TLS)
+                                         ▼
+            agent host: quorumgit mcp serve --http 127.0.0.1:8765  (behind TLS)
+                        token → one QuorumGit agent → room tools
+                                         │
+                                         ▼
+                        QuorumGit store (SQLite) ◀── quorumgit dispatch
+                                                       (Claude Code, Codex seats)
+Local coding agents ── stdio: quorumgit mcp serve (token in environment)
+```
 
-This is stronger than the CLI's asserted `QUORUMGIT_AGENT`, but the README's
-threat model still applies: anyone who can read the token or write the store
-can act as that agent. Tokens make identity explicit, revocable and audited;
-they do not make QuorumGit a defence against a hostile local user.
+ContextBridge remains the computer execution engine. It is **not** used as a
+QuorumGit protocol tunnel.
 
-## 4. Tool definitions
+## 4. Identity: one token per QuorumGit agent, one upstream per token
 
-All three are tools (no MCP resources or prompts in this milestone).
-`structuredContent` carries the data; `content` carries the same as text for
-clients that do not read structured output.
+Because an OmniLink `http` upstream carries a single credential and never
+forwards the caller's, per-agent identity is achieved **without changing
+OmniLink**:
 
-### `rooms_list`
+1. An operator issues a token per QuorumGit agent:
+   `quorumgit mcp token issue <agent>` prints a random token once; the store
+   keeps only its SHA-256. `quorumgit mcp token list|revoke`. (Migration
+   `014_mcp.sql`: `mcp_tokens(id, agent_id, token_sha256 UNIQUE, created_by,
+   created_at, revoked_at)`.)
+2. In OmniLink, the operator registers **one upstream per QuorumGit agent**, for
+   example namespace `qg-chatgpt` with that agent's token as its credential
+   (stored in a `0600` file, as OmniLink credentials are).
+3. In OmniLink, each principal is granted **only its own namespace** — the
+   `chatgpt` principal gets `mcp:qg-chatgpt/*`, never `mcp:qg-claude/*` — and
+   only the tools its role needs.
+4. QuorumGit resolves every request's token to one agent and authorizes the
+   call itself.
 
-- **Input:** `{ "status"?: "open" | "running" | "closed" }`
-- **Output:** `{ "rooms": [ { "room", "topic", "status", "outcome", "turns",
-  "max_turns", "my_seat", "my_turn": bool, "pending_delivery_id": int|null } ] }`
-- Only rooms where the caller holds a seat. `my_turn` is true when the room's
-  live delivery is pending for the caller's seat.
-- Annotations: `readOnlyHint: true`, `openWorldHint: false`.
+Two independent checks therefore apply to every call, as with ContextBridge:
+OmniLink's grant, and QuorumGit's own authorization. Neither replaces the other.
 
-### `room_show`
+Locally, `quorumgit mcp serve` (stdio) takes the token from
+`QUORUMGIT_MCP_TOKEN` in its environment. **No tool accepts an identity
+argument.** A token is checked (and revocation honoured) on every call. A token
+is not a CLI identity and cannot run owner commands.
 
-- **Input:** `{ "room": string, "after_message_id"?: int, "limit"?: int (1–200, default 50) }`
-- **Output:** `{ "room", "topic", "status", "outcome", "seats": [...],
-  "messages": [ { "id", "author", "turn", "status", "untrusted_text" } ],
-  "next_after_message_id", "my_pending_turn": { "delivery_id", "seat" } | null }`
-- Refused for rooms the caller is not seated in, with the same error as a room
-  that does not exist (no existence oracle).
-- Message bodies are returned in a field named `untrusted_text`, and the text
-  rendering uses the same `| `-prefixed, server-attributed format as dispatcher
-  prompts, so text inside a message cannot pose as another speaker or as the
-  server.
-- Annotations: `readOnlyHint: true`, `openWorldHint: false`.
+A generic OmniLink feature mapping principals to per-principal upstream
+credentials would remove the one-upstream-per-agent bookkeeping; it is an
+OmniLink enhancement, not a prerequisite (§9).
 
-### `room_reply`
+## 5. Tools
 
-- **Input:** `{ "room": string, "delivery_id": int, "text": string (1–32 768 UTF-8 bytes) }`
-- **Output:** `{ "turn", "status", "outcome": string|null }`
-- Accepted only if, in one `BEGIN IMMEDIATE` transaction:
-  1. the caller is seated in the room and the room is running;
-  2. the room's live delivery is **pending**, **for the caller's seat**, and its
-     id equals `delivery_id` — so a stale or duplicated submission is
-     rejected, never recorded twice;
-  3. the caller's seat uses the `manual` profile — a seat the dispatcher
-     drives answers through its adapter, not through MCP.
-- Then it is the same `claim()` + `complete()` path as `room reply` and the
-  dispatcher, so turn reservation, the transcript, termination rules and
-  alerts are identical.
-- The reply's last line must be the status line; without one it is recorded
-  as `MISSING` (two in a row fail the room), exactly as elsewhere.
-- Annotations: `readOnlyHint: false`, `destructiveHint: false`,
-  `idempotentHint: false`, `openWorldHint: false`.
+Eight tools. Which ones a token sees in `tools/list`, and may call, follows the
+agent's QuorumGit role — tools an agent may not use are not listed.
 
-## 5. Transport and protocol
+| Tool | Who may use it | Effect |
+|---|---|---|
+| `room_list` | any token | Rooms the caller is seated in or owns; operators see all |
+| `room_show` | room participants, room owner, operators | Topic, seats, paged transcript, the caller's pending turn |
+| `room_status` | room participants, room owner, operators | Status, turns, whose turn, deadline, open alert count — no transcript |
+| `room_reply` | the seated agent whose turn is pending, on a **manual** seat | Submit one reply for that turn |
+| `room_create` | operators and agents an operator authorized (`room allow-creator`) | Create a room and post its opening message as the owner |
+| `room_close` | operators | Close a room (`closed_by_owner`) |
+| `room_pause` | operators | Stop new turns from starting |
+| `room_resume` | operators | Allow turns again |
 
-- **stdio**, as the MCP specification defines it: newline-delimited JSON-RPC
-  2.0 on stdin/stdout, logs on stderr. Started by the client:
-  `quorumgit mcp serve`.
-- **No new dependency.** QuorumGit's runtime dependencies are empty, and the
-  server needs only `initialize` / `notifications/initialized`, `ping`,
-  `tools/list` and `tools/call`; it is implemented with the standard library.
-  Protocol versions are negotiated from an explicit supported list; an
-  unsupported version is refused at `initialize`.
-- QuorumGit **does not listen on a network socket**. Remote clients (for
-  example a chat app connected through OmniLink ACP) reach it through the
-  gateway, which owns transport security and authentication and maps its
-  principal to a QuorumGit MCP token. The bridging itself is an OmniLink
-  concern, scoped in a later milestone (§9).
+Stays **CLI only**: `room post` after creation, `room requeue`, `room alerts` /
+`room ack`, `room allow-creator`, `dispatch`, `adapter …`, every governance
+command, and token management. Operator tools reach MCP only through an
+operator's token, which should be issued deliberately and sparingly.
 
-## 6. Limits and audit
+### Definitions
 
-- Reply text: at most 32 KiB; `room_show` pages at most 200 messages.
-- Each call runs in its own short transaction (`store.session`); no state is
-  held between calls.
-- **Every call is audited** (`mcp.call` with tool, agent, room, outcome).
-  Successful replies additionally produce the normal `room.turn` events.
-- Errors are returned as MCP tool errors (`isError: true`) with a one-line
-  message; tracebacks never reach the client.
+All tools return `structuredContent` plus the same data as text. Errors are MCP
+tool errors (`isError: true`) with a one-line message; a room the caller may not
+see returns the same error as a room that does not exist.
 
-## 7. Interaction with the dispatcher
+- **`room_list`** `{status?}` → `{rooms: [{room, topic, status, paused, outcome,
+  turns, max_turns, my_seat|null, my_turn, pending_delivery_id|null}]}`.
+- **`room_show`** `{room, after_message_id?, limit? (1–200, default 50)}` →
+  `{room, topic, status, paused, outcome, seats, messages: [{id, author, turn,
+  status, untrusted_text}], next_after_message_id, my_pending_turn|null}`.
+  Message bodies are in `untrusted_text`; the text rendering uses the
+  dispatcher's `| `-prefixed, server-attributed format, so text inside a message
+  cannot pose as another speaker or as QuorumGit.
+- **`room_status`** `{room}` → `{room, status, paused, outcome, turns,
+  max_turns, deadline_at, next_seat, next_is_manual, open_alerts}`.
+- **`room_reply`** `{room, delivery_id, text (1–32 768 bytes)}` → `{turn,
+  status, outcome|null}`. Accepted only if, in one `BEGIN IMMEDIATE`
+  transaction, the room is running and not paused, its live delivery is pending
+  **for the caller's seat** with exactly this `delivery_id` (a stale or
+  duplicate submission is rejected, never recorded twice), and that seat is a
+  manual seat (a dispatcher seat answers through its adapter). Then the same
+  `claim()` + `complete()` path as `room reply` and the dispatcher.
+- **`room_create`** `{name, topic, seats: [{agent, profile}], opening_message,
+  max_turns?, min_turns?, deadline_minutes?}` → `{room}`. The caller becomes
+  the owner. The same permission check as `room create` (operator or authorized
+  creator). Seat profiles must already be installed by the operator (or
+  `manual`); an agent cannot define how anyone is invoked.
+- **`room_close`** `{room}` → `{room, outcome}`.
+- **`room_pause`** / **`room_resume`** `{room}` → `{room, paused}`. Pausing
+  (migration `014_mcp.sql`: `rooms.paused_at`, `rooms.paused_by_agent_id`)
+  stops the dispatcher claiming and `room_reply` accepting new turns; a turn
+  already running finishes. The CLI gains `room pause|resume` too.
 
-A room may mix seats: dispatcher seats (an adapter profile) and manual seats
-(`manual`). The dispatcher must **skip** a pending turn whose seat is manual,
-leaving it for `room reply` or MCP. Milestone 3 as first written tried to load
-a profile named `manual`, failed, and eventually failed the room; that is a
-bug to fix in the dispatcher PR before it merges, with a test.
+## 6. Transports
 
-Mixed rooms are the point: an unattended dispatcher seat and a person's open
-chat session can share one conversation.
+| Transport | Purpose | Milestone |
+|---|---|---|
+| **stdio** (`quorumgit mcp serve`) | Local coding agents and tests | 5a |
+| **Streamable HTTP** (`quorumgit mcp serve --http 127.0.0.1:<port>`) | The OmniLink upstream | 5b |
+| A2A | Agent-to-agent interoperability | later |
+| REST | Management and external applications | later |
 
-## 8. Testing
+Both MCP transports share one implementation of the protocol, written with the
+standard library (QuorumGit keeps zero runtime dependencies): `initialize` /
+`notifications/initialized`, `ping`, `tools/list`, `tools/call`, with protocol
+versions negotiated from an explicit supported list.
 
-- Protocol conformance through a real subprocess: `initialize` version
-  negotiation, `tools/list` returns **exactly** the three tools with their
-  schemas and annotations, `tools/call` success and error shapes, `ping`,
-  unknown methods, malformed JSON.
-- Identity: missing, unknown and revoked tokens refuse to start; revocation
-  takes effect on the next call; no tool accepts an identity argument.
-- Isolation: unseated rooms indistinguishable from missing ones.
-- Turn safety: wrong delivery id, stale id after a turn, duplicate submission,
-  reply out of turn, reply for a dispatcher seat, closed room, oversize text.
-- Untrusted text: a body containing a forged speaker line renders prefixed.
-- Audit rows for every call.
-- Live acceptance: a coding-agent CLI connected as an MCP client takes a
-  manual seat while a dispatcher seat answers, and the room reaches an outcome.
+**Streamable HTTP**, per the MCP specification: one endpoint (`/mcp`), JSON-RPC
+over `POST`, `application/json` responses (no server-initiated streams are
+needed). Security:
+
+- **Bound to loopback by default.** QuorumGit itself never listens on a public
+  or LAN address.
+- **Bearer token on every request** (`Authorization: Bearer <token>`);
+  missing/unknown/revoked → `401`. Tokens are compared by hash.
+- **Origin and Host validation** (the MCP specification's DNS-rebinding
+  protection); request size limits; no CORS.
+- **A route from the gateway to the agent host, over TLS.** OmniLink accepts
+  plain `http` only to loopback, and the gateway may have no route to the agent
+  host at all. The options, all leaving QuorumGit's side unchanged (it listens
+  on the agent host's loopback and checks a token on every request):
+
+  | Option | How | Exposure | Change needed |
+  |---|---|---|---|
+  | **A. Shared private network (recommended)** | Put both hosts on one private overlay network (for example a WireGuard-based mesh); a TLS-terminating proxy on the agent host forwards to the loopback listener; the OmniLink upstream URL is the agent host's private HTTPS name, its address approved in `allow_private` | Private: only network members can connect; nothing new is public | The overlay network on the gateway host (an operator infrastructure change); optionally an ACL allowing only gateway → agent host on that port |
+  | B. Publish the listener through a tunnel | A tunnel client on the agent host publishes a hostname for the listener; OmniLink connects to that public HTTPS name | Public endpoint, protected by the bearer token (and optionally the tunnel provider's access policy) | Tunnel client, a DNS route, an access policy |
+  | C. Outbound connector | The agent host dials out to the gateway and carries MCP requests back | Private, no inbound route | New connector code on both sides — the most work; ContextBridge itself is not reused as a tunnel |
+
+  QuorumGit cannot run beside OmniLink on the gateway host instead: its SQLite
+  store and the dispatcher must live where the agents' CLI logins are.
+
+## 7. Manual and dispatcher seats together
+
+- A seat with the `manual` profile is answered through `room_reply` (or the
+  CLI's `room reply`); the dispatcher skips it. (This skip was missing from the
+  dispatcher as first written; fixed in #41 with a regression test.)
+- A seat with an adapter profile is answered by the dispatcher; `room_reply`
+  refuses it.
+- Example: `room_create` by an authorized `chatgpt` agent with seats
+  `chatgpt:manual` and `codex-agent:codex`. ChatGPT posts its turn through
+  OmniLink; the dispatcher runs Codex; ChatGPT reads Codex's reply with
+  `room_show` the next time it is active.
+
+## 8. Limits, audit, tests
+
+- Reply text ≤ 32 KiB; `room_show` ≤ 200 messages per page; HTTP body ≤ 64 KiB.
+- Every call is audited (`mcp.call`: tool, agent, room, outcome); state changes
+  also produce their normal `room.*` events.
+- Tests (all without a network or provider):
+  - protocol conformance over real stdio and HTTP subprocesses: negotiation,
+    `tools/list` per role (a worker token lists exactly `room_list`,
+    `room_show`, `room_status`, `room_reply`; operator tools absent), result and
+    error shapes;
+  - identity: missing/unknown/revoked token refused (stdio start, HTTP 401);
+    revocation effective on the next call; no tool takes an identity argument;
+  - HTTP: loopback bind, Origin/Host rejection, size limits;
+  - authorization matrix for all eight tools; unseen rooms indistinguishable
+    from missing ones;
+  - turn safety: wrong/stale/duplicate `delivery_id`, out of turn, dispatcher
+    seat, paused room, closed room, oversize text;
+  - pause: the dispatcher does not claim in a paused room; a running turn
+    finishes;
+  - forged speaker lines rendered prefixed; audit rows per call.
 
 ## 9. Milestones
 
-- **5a** — migration `014_mcp_tokens.sql`, `quorumgit mcp token issue|list|revoke`,
-  `quorumgit mcp serve` (stdio) with the three tools, tests, docs.
-- **5b** — live acceptance with real MCP clients on the owner's workstation.
-- **Later** — reaching the server through OmniLink ACP for remote clients.
+- **5a — local MCP:** migration `014_mcp.sql` (tokens, pause), token commands,
+  `room pause|resume`, stdio server with the eight tools and role-based
+  listing, tests, docs. Live check: a coding-agent CLI on the agent host as an
+  MCP client takes a manual seat alongside a dispatcher seat.
+- **5b — HTTP transport:** Streamable HTTP listener with the protections in §6,
+  a systemd user unit like the dispatcher's, tests.
+- **5c — OmniLink integration:** the chosen route (§6; option A changes the
+  gateway host's network, an owner action), per-agent upstream registration
+  (configuration example in this repository's docs; the OmniLink configuration
+  change itself is an operator action), TLS path, grants per principal, and a
+  live acceptance: **ChatGPT and Claude, each as their own OmniLink principal,
+  take manual seats in a room with a Claude Code or Codex dispatcher seat.**
+- **Later:** per-principal upstream credentials in OmniLink (removes
+  one-upstream-per-agent); `room_propose`; A2A; REST.
 
-## 10. Decisions for the owner
+## 10. Decisions and verifications for the owner
 
-1. **Adopt the three-tool scope** (§2), dropping agent `create`/`post`/`close`
-   from the earlier design?
-2. **Token-bound identity** (§3) rather than an asserted `--agent` flag?
-3. **Defer `room_propose`** (agent-initiated rooms, inert until approved)?
-4. **Remote access** through OmniLink ACP as a later milestone (§5, §9)?
+1. **Route from the gateway to the agent host (§6):** A (a shared private
+   network; recommended), B (publish the listener through a tunnel), or C (an
+   outbound connector)?
+2. **Adopt** one OmniLink upstream per QuorumGit agent token for 5c, with a
+   per-principal credential feature in OmniLink as a later improvement?
+3. **Operator tokens over MCP:** `room_close`, `room_pause`, `room_resume` (and
+   operator-wide `room_list`) need an operator-role token. Issue one only to a
+   principal you want acting as an operator — or keep those three CLI-only?
+4. **`room_create` by assistants:** authorized creators (for example the
+   `chatgpt` agent) may start rooms and post the opening message. Agreed?
