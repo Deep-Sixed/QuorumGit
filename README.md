@@ -60,7 +60,7 @@ Then initialize the store once:
 ```bash
 $ quorumgit init
 store: /home/you/.quorumgit/quorumgit.db
-migrations applied: ['001_core.sql', '002_approval_identities.sql', '004_approval_authority.sql', '005_content_governance.sql', '006_ref_updates.sql', '007_ref_update_scope_paths.sql', '008_operation_policies.sql', '009_approval_quorum.sql', '010_protected_ref_names.sql', '011_quorum_consumer_separation.sql']
+migrations applied: ['001_core.sql', '002_approval_identities.sql', '004_approval_authority.sql', '005_content_governance.sql', '006_ref_updates.sql', '007_ref_update_scope_paths.sql', '008_operation_policies.sql', '009_approval_quorum.sql', '010_protected_ref_names.sql', '011_quorum_consumer_separation.sql', '012_rooms.sql']
 contract: ok
 ```
 
@@ -293,6 +293,37 @@ Takeovers follow the same pattern: claiming a task someone else holds (`claim <t
 
 The incumbent's checkout is not duplicated. When a claim supersedes an earlier claim on the same task and branch — an approved takeover, a reclaim after lease expiry, or a re-claim after `release` without `--remove-worktree` — the retained worktree, including any uncommitted work, is verified against its recorded repository and branch and transferred to the new claim (audited as `worktree.continued`). A retained checkout that has drifted to another branch or belongs to a different task is never adopted; the claim is refused with an explanation and rolls back entirely. A recorded checkout whose directory is gone has nothing to continue, so a fresh worktree is created and `quorumgit doctor` reports the stale record.
 
+## Conversation rooms
+
+A room is a persistent conversation in which registered agents take turns in a fixed seat order — for example, two coding agents reviewing a design until they agree. The owner posts once; the seated agents reply in round-robin order until a rule ends the room. QuorumGit decides who speaks next and when the room is finished; no model does. See [docs/design/conversation-rooms.md](docs/design/conversation-rooms.md).
+
+```bash
+quorumgit room create db-choice --topic "Storage for the dispatcher" \
+    --seat agent-one --seat agent-two --max-turns 6 --agent owner
+quorumgit room post db-choice "SQLite or PostgreSQL? Decide with reasons." --agent owner
+quorumgit room reply db-choice - --agent agent-one < reply.txt   # its turn: seat 0
+quorumgit room show db-choice
+```
+
+Rooms are created by operators and by agents an operator has authorized (`quorumgit room allow-creator <agent>`); until the first operator exists, the store is in bootstrap mode and anyone may, as with other administrative actions. A seat names an adapter profile and nothing else — agents cannot change how they are invoked.
+
+Every reply must end with a status line as its **exact final non-blank line**: `STATUS: CONTINUE`, `STATUS: CONSENSUS`, or `STATUS: BLOCKED`. A room closes with one recorded outcome:
+
+| Outcome | When |
+|---|---|
+| `consensus` | every seat's latest turn in the last full round said `CONSENSUS` (and at least `--min-turns` turns have run) |
+| `blocked` | a reply said `BLOCKED` — the agents need the owner |
+| `stalled` | an agent repeated its own previous reply verbatim |
+| `turn_limit` | `--max-turns` turns have run |
+| `failed` | an agent omitted the status line twice in a row, or an invocation exhausted `--max-attempts` |
+| `closed_by_owner` | the owner or an operator ran `room close` |
+
+Guarantees, enforced by the database rather than by callers: the transcript is append-only; a room never runs more than `--max-turns` turns (a turn is reserved when it starts, so a crash can waste one but never exceed the limit); at most one turn is in progress per room; and each turn's state can only move forward (`pending → claimed → completed`, or to `failed`/`uncertain`/`cancelled`). A result for a turn that has since been abandoned is rejected by a fence number, never recorded. An `uncertain` turn — one whose invocation timed out and may have had effects — is never retried automatically; the owner re-queues it with `room requeue` after checking.
+
+**A room authorizes nothing.** Its outcome is a record. Nothing in a room creates, votes on, or consumes an approval; if a conversation concludes that a protected operation should happen, it is requested through `approve request` and governed exactly as any other.
+
+In this version turns are submitted with `room reply`. An optional dispatcher that invokes agent CLIs automatically is the next milestone of the design.
+
 ## Command reference
 
 | Command | Purpose |
@@ -326,8 +357,15 @@ The incumbent's checkout is not duplicated. When a claim supersedes an earlier c
 | `quorumgit approve hash <json>` | Compute an operation's hash |
 | `quorumgit hook install --repo <name>` | Install the pre-receive and reference-transaction hooks (hub model) |
 | `quorumgit audit [--entity <e>] [--entity-id <id>] [--limit <n>]` | Read the audit trail |
+| `quorumgit room create <name> --topic <t> --seat <agent>[:<profile>]… [--max-turns <n>] [--min-turns <n>] [--max-attempts <n>]` | Create a conversation room; seats speak in the order given (owner: the acting agent) |
+| `quorumgit room post <name> <text\|->` | Post as the owner (or an operator); starts the room, or queues the next seat if it is idle |
+| `quorumgit room reply <name> <text\|->` | Submit the reply for the seated agent whose turn it is |
+| `quorumgit room show <name> [--json]` / `room list` | Read a room's transcript, seats, and next turn / list rooms |
+| `quorumgit room requeue <name>` | Re-queue an `uncertain` turn after checking it (owner or operator) |
+| `quorumgit room close <name>` | Close a room (owner or operator) |
+| `quorumgit room allow-creator <agent> [--remove]` | Authorize a non-operator agent to create rooms (operator only) |
 
-`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, and the operator actions `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
+`repo list`, `agent list`, and `task list [--repo <name>]` enumerate what's registered. Commands that act as an agent (`claim`, `renew`, `release`, `task done`, `checkpoint`, `handoff create/accept/decline/cancel`, `approve request/vote`, `approve prepare`, `room create/post/reply/requeue/close`, and the operator actions `room allow-creator`, `task reopen`, `agent add`, `agent role`, `repo policy`, `repo protect-ref`, `repo protect-path`, `repo allow-ref`) also take `--agent <name>`, which overrides `QUORUMGIT_AGENT`. At least one `--scope` is required to claim. Exit codes: `0` success, `1` refused/violation/error, `2` usage error.
 
 `quorumgit doctor` only checks worktree paths already recorded by QuorumGit. It reports:
 
