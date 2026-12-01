@@ -18,6 +18,7 @@ assistant ── OAuth ──▶ OmniLink (gateway host)
                                 │  HTTPS (public name, through the tunnel)
                                 ▼
                          tunnel provider's edge
+                           admits only the gateway's address (required)
                                 │  outbound tunnel from the agent host
                                 ▼
 agent host: tunnel client ──▶ quorumgit mcp serve --http 127.0.0.1:8765
@@ -25,8 +26,10 @@ agent host: tunnel client ──▶ quorumgit mcp serve --http 127.0.0.1:8765
 ```
 
 Owner decisions this follows (design §10): the gateway reaches the agent host
-**through a tunnel the agent host publishes** (route B), and each QuorumGit
-agent gets **its own OmniLink upstream** (no OmniLink code change).
+**through a tunnel the agent host publishes** (route B), the tunnel's host name
+**admits only the gateway's address** (a required edge rule, so OmniLink is the
+only way in), and each QuorumGit agent gets **its own OmniLink upstream** (no
+OmniLink code change).
 
 Two independent checks apply to every call: OmniLink's grant for the calling
 principal, and QuorumGit's own check of the token and the agent's role.
@@ -83,13 +86,20 @@ ingress:
 - Publish only `/mcp`; everything else gets 404 at the edge.
 - The tunnel keeps the public `Host` header, which is why step 1 allows it.
   QuorumGit still refuses any other `Host` (421) and any browser `Origin` (403).
-- **The endpoint is public, so the token is what protects it.** Tokens are 256
-  bits of randomness and are checked before a request body is read. As defence
-  in depth, restrict the host name at the edge to the gateway's egress address
-  (for Cloudflare: an Access application whose policy includes only that IP).
-  OmniLink sends one credential header per upstream, so an edge policy based on
-  a second set of client headers (such as an Access service token) is not usable
-  with it today.
+- **Required: only the gateway may reach the host name.** Restrict it at the
+  edge to the gateway host's egress address, so OmniLink is the only way in.
+  For Cloudflare, that is an Access application covering the host name, with
+  one policy whose only include rule is that IP address, so every other source
+  is denied before a request reaches the tunnel. **Create that rule before the
+  host name is routed to the tunnel**, so the endpoint is never reachable
+  without it, and update it if the gateway's address changes.
+  Base the rule on the source address. OmniLink sends one credential header
+  per upstream, so a rule that needs a second set of client headers (such as
+  an Access service token) would refuse OmniLink too.
+- Behind the edge rule, the per-agent token still decides who the caller is
+  and what it may do: tokens are 256 bits of randomness, checked before a
+  request body is read. The edge rule limits *where* requests may come from;
+  the token never stops being required.
 
 ## 3. OmniLink on the gateway host
 
@@ -144,5 +154,8 @@ The milestone is accepted when, in one room:
      calling agent;
    - one principal calling the other's upstream gets `Unknown tool` from
      OmniLink; a worker calling `room_pause` gets `Unknown tool` from QuorumGit;
-   - a request to the public name without a token gets `401`, and with a
+   - a request to the public name **from any address other than the gateway's**
+     is refused at the edge and never reaches QuorumGit, even with a valid
+     token (no `mcp.call` or listener log line appears for it);
+   - from the gateway host, a request without a token gets `401`, and with a
      revoked token (`quorumgit mcp token revoke <id>`) also `401`.

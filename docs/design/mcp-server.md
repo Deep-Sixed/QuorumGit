@@ -261,8 +261,9 @@ needed). Security:
    separate milestone, after room communication is operational. They are not
    exposed by milestones 5a–5c.
 4. **Route (decided for 5c):** option B, the agent host publishes the
-   listener through a tunnel. The public endpoint is protected by the per-agent
-   token, and optionally by an edge policy limited to the gateway's address.
+   listener through a tunnel. An edge rule admitting only the gateway's
+   address is **required**, so OmniLink is the only way in; the per-agent token
+   is still checked on every request behind it.
    Setup: [docs/deploy/omnilink.md](../deploy/omnilink.md).
 5. **Identity (decided for 5c):** one OmniLink upstream per QuorumGit agent
    token, with no OmniLink code change. Generic per-principal upstream
