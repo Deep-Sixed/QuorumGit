@@ -1,6 +1,6 @@
 {
-  "schema": "evecor.notary.vectors.v1",
-  "profile": "RFC 8785 (JCS), EVECOR profile",
+  "schema": "quorumgit.canonicalization.vectors.v1",
+  "profile": "RFC 8785 (JCS), QuorumGit profile",
   "accept": [
     {
       "name": "utf16_vs_codepoint_ordering",
@@ -99,11 +99,11 @@
       "why": "Control chars escaped; solidus and non-ASCII NOT escaped.",
       "input": {
         "s": "Line1\nLine2\tTab",
-        "u": "https://evecor.internal",
+        "u": "https://example.internal",
         "e": "café → ω"
       },
-      "canonical": "{\"e\":\"café → ω\",\"s\":\"Line1\\nLine2\\tTab\",\"u\":\"https://evecor.internal\"}",
-      "digest": "sha256:ae3216b38c0f2f3aeb24b8cda9f16f9ee6d1f1a3227f37d630eaf136716bd001"
+      "canonical": "{\"e\":\"café → ω\",\"s\":\"Line1\\nLine2\\tTab\",\"u\":\"https://example.internal\"}",
+      "digest": "sha256:f855901fd70aee57d5e2248224ef3d6e214c557ed2a828513810a7eca4f61fa2"
     }
   ],
   "reject": [
@@ -111,13 +111,13 @@
       "name": "float_value",
       "why": "Python repr() and ECMAScript Number::toString disagree on some doubles.",
       "input": "{'x': 1.5}",
-      "error_contains": "float values are outside the EVECOR prof"
+      "error_contains": "floats are outside the profile"
     },
     {
       "name": "integer_above_safe_range",
       "why": "Beyond 2**53-1 the JCS number form is not guaranteed.",
       "input": "{'x': 9007199254740992}",
-      "error_contains": "integer 9007199254740992 outside the dou"
+      "error_contains": "integer 9007199254740992 outside +/-(2**53-1)"
     },
     {
       "name": "non_string_key",
@@ -129,7 +129,7 @@
       "name": "nan",
       "why": "NaN is not JSON.",
       "input": "{'x': nan}",
-      "error_contains": "float values are outside the EVECOR prof"
+      "error_contains": "floats are outside the profile"
     },
     {
       "name": "unsupported_type",
