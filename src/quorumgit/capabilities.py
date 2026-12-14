@@ -288,18 +288,16 @@ def probe_capabilities(profile: Profile, workdir: Path,
     probed_at = _now()
     version = cli_version(profile, base_env)
 
-    results = [adapters.run(profile, adapters.PROBE_PROMPT, workdir=workdir,
-                            base_env=base_env)]
-    first_session = results[0].native_session
-    if profile.resume_args is not None and first_session:
-        results.append(adapters.run(profile, adapters.PROBE_PROMPT, workdir=workdir,
-                                    session=first_session, base_env=base_env))
-
     notes: list[str] = []
     problems: list[str] = []
-    models, efforts = [], []
+    models: list[Value] = []
+    efforts: list[Value] = []
     tokens: dict[str, list[dict[str, Value]]] = {"turn": [], "session": []}
-    for n, result in enumerate(results, start=1):
+
+    def observe_turn(result: adapters.AdapterResult) -> None:
+        # Read now: the session record grows with every turn, and the next
+        # turn would otherwise be read in place of this one.
+        n = len(models) + 1
         sources = _Sources(profile, result.stdout, result.native_session)
         models.append(_text_value(sources, observe.model, notes, f"turn {n} model"))
         efforts.append(_text_value(sources, observe.effort, notes, f"turn {n} effort"))
@@ -308,6 +306,15 @@ def probe_capabilities(profile: Profile, workdir: Path,
             if where is not None:
                 tokens[kind].append(
                     _counter_values(sources, where, notes, f"turn {n} tokens.{kind}"))
+
+    results = [adapters.run(profile, adapters.PROBE_PROMPT, workdir=workdir,
+                            base_env=base_env)]
+    observe_turn(results[0])
+    first_session = results[0].native_session
+    if profile.resume_args is not None and first_session:
+        results.append(adapters.run(profile, adapters.PROBE_PROMPT, workdir=workdir,
+                                    session=first_session, base_env=base_env))
+        observe_turn(results[1])
 
     model, model_check = _compare(observe.requested_model, models, "model", problems)
     effort, effort_check = _compare(observe.requested_effort, efforts, "effort", problems)

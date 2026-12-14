@@ -188,6 +188,19 @@ def test_probe_reports_observed_values_and_verifies_counters(cfg, home):
     json.dumps(snapshot)  # JSON-ready
 
 
+def test_record_counters_are_read_after_each_turn(cfg, home):
+    # The record holds every turn so far; turn 1 must not be read after turn 2.
+    observe = OBSERVE.replace(
+        '[observe.tokens.turn]\nsource = "stdout_json"\n',
+        '[observe.tokens.turn]\nsource = "record"\nmatch = { type = "usage" }\n')
+    assert observe != OBSERVE
+    snapshot = _probe(cfg, home, observe=observe)
+    turn = snapshot["tokens"]["turn"]
+    assert [t["input"]["value"] for t in turn["turns"]] == [101, 102]
+    assert turn["method"] == "session_record"
+    assert turn["semantics_verified"] and snapshot["problems"] == []
+
+
 def test_counters_that_are_not_running_totals_are_unknown(cfg, home):
     snapshot = _probe(cfg, home, env={"FAKE_USAGE_BAD": "1"})
     for counter in snapshot["tokens"].values():

@@ -21,7 +21,8 @@ Reads the prompt from stdin and answers according to MODE:
               "by_model.<model>". The turn number is the number of lines in
               the session record ($FAKE_RECORD_DIR is required). The model is
               $FAKE_MODEL (default model-a), or $FAKE_MODEL_LATER after turn 1;
-              $FAKE_USAGE_BAD makes the per-session totals wrong
+              $FAKE_USAGE_BAD makes the per-session totals wrong. It also
+              appends the per-turn counts to the record as a "usage" line
 
 With $FAKE_RECORD_DIR set, every mode first appends $FAKE_RECORD_TEXT (default
 "clean record") to $FAKE_RECORD_DIR/rollout-<session>.jsonl, the way a CLI
@@ -145,9 +146,9 @@ def main() -> int:
                           "session_id": session}))
     elif args.mode == "usage":
         assert record_dir
-        with open(os.path.join(record_dir, f"rollout-{session}.jsonl"),
-                  encoding="utf-8") as fh:
-            turn = sum(1 for _ in fh)
+        record = os.path.join(record_dir, f"rollout-{session}.jsonl")
+        with open(record, encoding="utf-8") as fh:
+            turn = sum(1 for line in fh if not line.startswith('{"type": "usage"'))
         model = os.environ.get("FAKE_MODEL", "model-a")
         if turn > 1:
             model = os.environ.get("FAKE_MODEL_LATER", model)
@@ -158,6 +159,8 @@ def main() -> int:
         totals = {k: sum(counted(n)[k] for n in range(1, turn + 1)) for k in counted(1)}
         if os.environ.get("FAKE_USAGE_BAD"):
             totals = counted(turn)
+        with open(record, "a", encoding="utf-8") as fh:  # the per-turn counts again
+            fh.write(json.dumps({"type": "usage", "usage": counted(turn)}) + "\n")
         print(json.dumps({"result": "OK", "session_id": session, "is_error": False,
                           "usage": counted(turn),
                           "by_model": {model: {**totals, "name": model}}}))
