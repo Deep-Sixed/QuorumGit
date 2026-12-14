@@ -313,16 +313,22 @@ def test_resume_without_resume_args_is_refused(cfg, workdir):
     "path", sorted((Path(__file__).parent.parent / "docs" / "adapters").glob("*.toml")),
     ids=lambda p: p.stem,
 )
-def test_documented_example_profiles_are_valid(path):
+def test_documented_example_profiles_are_valid(path, tmp_path):
     # The examples' executables are POSIX placeholders the operator replaces
     # (not absolute on Windows); everything else must parse as written.
     replacement = f"executable = '{sys.executable}'"
     text = re.sub(r"(?m)^executable = .*$", lambda _: replacement,  # literal: no escapes
                   path.read_text(encoding="utf-8"))
+    if os.name != "posix":
+        # Isolation homes are POSIX placeholders too.
+        text = text.replace("/home/USER", tmp_path.as_posix())
     profile = adapters.parse_profile(path.stem, text)
     assert profile.resume_args is not None
     assert profile.session_lost_markers
     assert profile.env_unset, "examples must drop provider API keys"
+    if path.stem != "claude-code":
+        # Its example isolates with CLI flags; the others need a home directory.
+        assert profile.isolation is not None and profile.isolation.records
 
 
 def test_cli_adapter_list_and_check(cfg):
@@ -418,3 +424,151 @@ def test_reported_error_in_a_json_lines_result_is_a_failure(cfg):
                            done("Answer.\nSTATUS: CONTINUE", False)])
     text, session = adapters.parse_output(profile, recovered, out_file_text=None)
     assert text == "Answer.\nSTATUS: CONTINUE" and session == "t-1"
+
+
+# --------------------------------------------------------- instruction isolation
+
+FORBID = ("AGENTS.md", "RULES.md", "INSTRUCTIONS.md")
+
+
+def _isolated_text(home: Path, *, records: bool = True, extra: str = "",
+                   record_text: str | None = None) -> str:
+    env = {"FAKE_HOME": str(home), "FAKE_RECORD_DIR": str(home / "sessions")}
+    if record_text is not None:
+        env["FAKE_RECORD_TEXT"] = record_text
+    env_set = ", ".join(f"{k} = '{v}'" for k, v in env.items())
+    iso = f"[isolation]\nhome = '{home}'\nforbid = {_toml_list(list(FORBID))}\n" + extra
+    if records:
+        iso += ("records = ['sessions/rollout-{session}.jsonl']\n"
+                "record_forbid = ['<user_instructions>', 'user_global']\n")
+    return _profile_text("json", extra=f"[env]\nset = {{ {env_set} }}\n{iso}")
+
+
+@pytest.fixture()
+def iso_home(tmp_path) -> Path:
+    home = tmp_path / "agent-home"
+    home.mkdir()
+    if os.name == "posix":
+        os.chmod(home, 0o700)
+    (home / "auth.json").write_text("{}", encoding="utf-8")
+    return home
+
+
+def test_isolated_profile_runs_and_checks_its_session_record(cfg, workdir, iso_home):
+    profile = _install(cfg, "iso", _isolated_text(iso_home))
+    assert profile.isolation is not None
+    assert profile.isolation.forbid == FORBID
+    assert adapters.check(profile) == []
+    first = adapters.run(profile, "hello", workdir=workdir)
+    assert first.native_session == "session-new-1"
+    second = adapters.run(profile, "again", workdir=workdir, session="s-42")
+    assert second.native_session == "s-42"
+
+
+@pytest.mark.parametrize("where", ["AGENTS.md", "config/RULES.md", "rules/INSTRUCTIONS.md"])
+def test_instruction_file_in_home_refuses_the_turn_before_it_starts(
+        cfg, workdir, iso_home, where):
+    target = iso_home / where
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("host instructions", encoding="utf-8")
+    profile = _install(cfg, "iso", _isolated_text(iso_home))
+    with pytest.raises(adapters.InstructionLeak, match="instruction file in isolation home"):
+        adapters.run(profile, "hello", workdir=workdir)
+    # Nothing ran: the agent never wrote a session record.
+    assert not (iso_home / "sessions").exists()
+    assert any(where.split("/")[-1] in p for p in adapters.check(profile))
+
+
+def test_instruction_file_in_working_directory_refuses_the_turn(cfg, workdir, iso_home):
+    (workdir / "AGENTS.md").write_text("project rules", encoding="utf-8")
+    profile = _install(cfg, "iso", _isolated_text(iso_home))
+    with pytest.raises(adapters.InstructionLeak, match="working directory"):
+        adapters.run(profile, "hello", workdir=workdir)
+
+
+def test_ignored_subtree_is_not_scanned(cfg, workdir, iso_home):
+    vendor = iso_home / "skills" / ".system"
+    vendor.mkdir(parents=True)
+    (vendor / "AGENTS.md").write_text("vendor-shipped", encoding="utf-8")
+    profile = _install(cfg, "iso", _isolated_text(iso_home, extra="ignore = ['skills/.system']\n"))
+    assert adapters.run(profile, "hello", workdir=workdir).text
+    (iso_home / "skills" / "AGENTS.md").write_text("user skill", encoding="utf-8")
+    with pytest.raises(adapters.InstructionLeak):
+        adapters.run(profile, "hello", workdir=workdir)
+
+
+def test_injected_instructions_in_the_record_discard_the_reply(cfg, workdir, iso_home):
+    profile = _install(cfg, "iso", _isolated_text(
+        iso_home, record_text='{"base_instructions": "<user_instructions> NEXUS"}'))
+    with pytest.raises(adapters.InstructionLeak, match="loaded host instructions"):
+        adapters.run(profile, "hello", workdir=workdir)
+
+
+def test_missing_session_record_fails_closed(cfg, workdir, iso_home):
+    text = _isolated_text(iso_home).replace(
+        "sessions/rollout-{session}.jsonl", "elsewhere/rollout-{session}.jsonl")
+    profile = _install(cfg, "iso", text)
+    with pytest.raises(adapters.InstructionLeak, match="no session record found"):
+        adapters.run(profile, "hello", workdir=workdir)
+
+
+def test_session_id_cannot_widen_the_record_glob(iso_home):
+    iso = adapters.Isolation(home=iso_home, forbid=FORBID,
+                             records=("rollout-{session}.jsonl",), record_forbid=("x",))
+    (iso_home / "rollout-a.jsonl").write_text("clean", encoding="utf-8")
+    for bad in ("*", "../a", "a/b", None):
+        with pytest.raises(adapters.InstructionLeak):
+            adapters.verify_session_record(iso, bad)
+    adapters.verify_session_record(iso, "a")
+
+
+def test_isolation_check_without_records_only_scans_files(cfg, workdir, iso_home):
+    profile = _install(cfg, "iso", _isolated_text(iso_home, records=False))
+    assert profile.isolation is not None and profile.isolation.records == ()
+    assert adapters.run(profile, "hello", workdir=workdir).text
+
+
+@pytest.mark.parametrize(("extra", "message"), [
+    ("home = 'relative/home'", "absolute path"),
+    ("home = '{other}'", "value in env.set"),
+    ("home = '{home}'", "list of strings"),
+    ("home = '{home}'\nforbid = []", "plain file names"),
+    ("home = '{home}'\nforbid = ['dir/AGENTS.md']", "plain file names"),
+    ("home = '{home}'\nforbid = ['A.md']\nignore = ['../outside']", "without '..'"),
+    ("home = '{home}'\nforbid = ['A.md']\nrecords = ['s/{{session}}.log']", "go together"),
+    ("home = '{home}'\nforbid = ['A.md']\nrecord_forbid = ['x']", "go together"),
+    ("home = '{home}'\nforbid = ['A.md']\nrecords = ['s/fixed.log']\nrecord_forbid = ['x']", "{session}"),
+    ("home = '{home}'\nforbid = ['A.md']\nrecords = ['s/{{workdir}}-{{session}}']\nrecord_forbid = ['x']",
+     "{session}"),
+    ("home = '{home}'\nforbid = ['A.md']\nrecord_forbid = ['']\nrecords = ['s/{{session}}']", "empty marker"),
+    ("home = '{home}'\nforbid = ['A.md']\nunexpected = 1", "unknown keys"),
+])
+def test_isolation_section_is_validated(tmp_path, extra, message):
+    home = tmp_path / "h"
+    body = extra.format(home=home, other=tmp_path / "other")
+    text = _profile_text("json", extra=f"[env]\nset = {{ FAKE_HOME = '{home}' }}\n"
+                                        f"[isolation]\n{body}\n")
+    with pytest.raises(adapters.ProfileError, match=re.escape(message)):
+        adapters.parse_profile("p", text)
+
+
+def test_isolation_records_need_a_session_source(tmp_path):
+    home = tmp_path / "h"
+    text = (f"executable = '{sys.executable}'\nnew_session_args = []\n"
+            "timeout_seconds = 5\n"
+            f"[env]\nset = {{ FAKE_HOME = '{home}' }}\n"
+            f"[isolation]\nhome = '{home}'\nforbid = ['A.md']\nrecords = ['{{session}}']\n"
+            "record_forbid = ['x']\n"
+            "[result]\nsource = 'stdout_json'\npath = '$.result'\n")
+    with pytest.raises(adapters.ProfileError, match="needs a \\[session\\] source"):
+        adapters.parse_profile("p", text)
+
+
+def test_check_reports_missing_or_shared_isolation_home(cfg, tmp_path):
+    home = tmp_path / "missing-home"
+    profile = _install(cfg, "iso", _isolated_text(home))
+    assert any("does not exist" in p for p in adapters.check(profile))
+    if os.name == "posix":
+        home.mkdir()
+        os.chmod(home, 0o777)
+        assert any("writable by other users" in p for p in adapters.check(profile))

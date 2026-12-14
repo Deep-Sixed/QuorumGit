@@ -36,13 +36,17 @@ Edit each file:
   put the script's absolute path first in both argument lists (the Codex
   example explains this). The service's PATH does not include version
   managers such as nvm.
-- For Codex, create the isolated home the profile points at, so the agent
-  loads no global instruction files:
+- For Codex and Antigravity, create the isolated home each profile points
+  at, so the agent loads no global instruction files. Each example's header
+  gives the commands; for Codex:
 
   ```bash
-  mkdir -p ~/.quorumgit/codex-home && chmod 700 ~/.quorumgit/codex-home
-  ln -s ~/.codex/auth.json ~/.quorumgit/codex-home/auth.json
+  mkdir -p ~/.quorumgit/profiles/codex/home && chmod 700 ~/.quorumgit/profiles/codex/home
+  ln -s ~/.codex/auth.json ~/.quorumgit/profiles/codex/home/auth.json
   ```
+
+  `adapter check` then fails if an instruction file named in the profile's
+  `[isolation]` section is in that home.
 
 Then check, and probe, each profile:
 

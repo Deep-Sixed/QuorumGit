@@ -15,6 +15,10 @@ Reads the prompt from stdin and answers according to MODE:
   hang        sleeps far beyond any test timeout
   spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
   env         replies with which FAKE_* environment variables are present
+
+With $FAKE_RECORD_DIR set, every mode first appends $FAKE_RECORD_TEXT (default
+"clean record") to $FAKE_RECORD_DIR/rollout-<session>.jsonl, the way a CLI
+records its session under its home directory.
   talk        a room participant: saves each prompt to $FAKE_PROMPT_DIR as
               <FAKE_NAME>-<n>.txt and answers its n-th call with the n-th entry
               of $FAKE_STATUSES (comma-separated, last entry repeats):
@@ -54,6 +58,13 @@ def main() -> int:
     args = parser.parse_args()
     prompt = sys.stdin.read()
     session = args.resume or "session-new-1"
+    record_dir = os.environ.get("FAKE_RECORD_DIR")
+    if record_dir:
+        # Like a CLI writing its own session record under its home directory.
+        os.makedirs(record_dir, exist_ok=True)
+        with open(os.path.join(record_dir, f"rollout-{session}.jsonl"), "a",
+                  encoding="utf-8") as fh:
+            fh.write(os.environ.get("FAKE_RECORD_TEXT", "clean record") + "\n")
 
     if args.mode == "json":
         print(json.dumps({"type": "result", "result": reply_text(prompt, args),

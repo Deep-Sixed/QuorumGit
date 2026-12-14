@@ -42,14 +42,39 @@ Profile format::
     [session_lost]
     stderr_contains = ["no session found"]       # optional: resume target is gone
 
+    [isolation]                                  # optional: instruction isolation
+    home = "/operator/managed/dir"               # the CLI's own home; must be an env.set value
+    forbid = ["INSTRUCTIONS.md"]                 # file names the CLI loads instructions from
+    ignore = ["skills/.system"]                  # optional: subtrees of home not scanned
+    records = ["sessions/*/*-{session}.jsonl"]   # optional: the session record, under home
+    record_forbid = ["<user_instructions>"]      # what must never appear in that record
+
 Argument placeholders: ``{workdir}``, ``{session}`` (``resume_args`` only),
 and ``{out_file}`` (required somewhere in the arguments when
 ``result.source = "out_file"``). Any other ``{...}`` is an error. Arguments
 are passed as a list, never through a shell; the prompt goes to stdin.
+
+Instruction isolation: a room carries its own instructions, so an agent must
+not also load instruction files from the host (a global ``AGENTS.md``, rules
+in its configuration home). Most CLIs read those from a home directory, which
+a profile moves with ``env.set``. ``[isolation]`` names that directory and
+QuorumGit then checks it on every turn, failing closed:
+
+* before the program starts, the home and the room's working directory must
+  hold no file or directory named in ``forbid`` (outside ``ignore``), the
+  names that CLI reads instructions from;
+* after it finishes, the session record the CLI wrote under the home
+  (``records``, with ``{session}``) must exist and contain none of
+  ``record_forbid``, the markers that CLI uses when it injects host
+  instructions. Otherwise the reply is discarded and the turn fails.
+
+These checks find known instruction sources by name and marker; they are
+requalified per CLI version. They do not confine tools.
 """
 
 from __future__ import annotations
 
+import glob
 import json
 import os
 import re
@@ -72,6 +97,7 @@ PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _JSON_PATH = re.compile(r"^\$(\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _KNOWN_PLACEHOLDERS = {"workdir", "session", "out_file"}
+_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 RESULT_SOURCES = ("stdout_json", "stdout_jsonl", "out_file")
 SESSION_SOURCES = ("stdout_json", "stdout_jsonl", "none")
@@ -91,6 +117,10 @@ class InvocationFailed(AdapterError):
     """The program exited non-zero, reported an error, or produced no reply."""
 
 
+class InstructionLeak(InvocationFailed):
+    """Host instruction files were present, or the agent's session loaded them."""
+
+
 class AdapterTimeout(AdapterError):
     """The program exceeded its timeout; its whole process group was killed."""
 
@@ -107,6 +137,15 @@ class Extraction:
 
 
 @dataclass(frozen=True)
+class Isolation:
+    home: Path
+    forbid: tuple[str, ...]
+    ignore: tuple[str, ...] = ()
+    records: tuple[str, ...] = ()
+    record_forbid: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class Profile:
     name: str
     executable: str
@@ -120,6 +159,7 @@ class Profile:
     session: Extraction
     session_lost_markers: tuple[str, ...]
     source_path: Path | None = None
+    isolation: Isolation | None = None
 
 
 @dataclass(frozen=True)
@@ -218,7 +258,7 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
     except tomllib.TOMLDecodeError as exc:
         raise ProfileError(f"Profile {name}: invalid TOML: {exc}") from exc
     allowed = {"executable", "new_session_args", "resume_args", "timeout_seconds",
-               "prompt", "env", "result", "session", "session_lost"}
+               "prompt", "env", "result", "session", "session_lost", "isolation"}
     unknown = set(data) - allowed
     if unknown:
         raise ProfileError(f"Profile {name}: unknown keys {sorted(unknown)}")
@@ -294,6 +334,11 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
                     f"{{out_file}} in {label}."
                 )
 
+    isolation = (
+        _isolation(name, data["isolation"], env_set, session)
+        if "isolation" in data else None
+    )
+
     return Profile(
         name=name,
         executable=executable,
@@ -307,7 +352,114 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
         session=session,
         session_lost_markers=markers,
         source_path=source_path,
+        isolation=isolation,
     )
+
+
+def _relative(value: str, key: str) -> str:
+    parts = Path(value).parts
+    if not value or os.path.isabs(value) or ".." in parts or "\\" in value:
+        raise ProfileError(f"{key} entries must be relative paths without '..'.")
+    return value
+
+
+def _isolation(name: str, table: Any, env_set: Mapping[str, str],
+               session: Extraction) -> Isolation:
+    if not isinstance(table, dict):
+        raise ProfileError(f"Profile {name}: [isolation] must be a table.")
+    unknown = set(table) - {"home", "forbid", "ignore", "records", "record_forbid"}
+    if unknown:
+        raise ProfileError(f"Profile {name}: [isolation] has unknown keys {sorted(unknown)}")
+    home = table.get("home")
+    if not isinstance(home, str) or not os.path.isabs(home):
+        raise ProfileError(f"Profile {name}: isolation.home must be an absolute path.")
+    if home not in env_set.values():
+        raise ProfileError(
+            f"Profile {name}: isolation.home must be the directory the CLI is "
+            "pointed at, so it must also be a value in env.set."
+        )
+    forbid = _string_list(table.get("forbid"), "isolation.forbid")
+    if not forbid or any(not f or "/" in f or "\\" in f for f in forbid):
+        raise ProfileError(
+            f"Profile {name}: isolation.forbid must list the plain file names the "
+            "CLI reads instructions from."
+        )
+    ignore = tuple(_relative(v, "isolation.ignore")
+                   for v in _string_list(table.get("ignore", []), "isolation.ignore"))
+    records = tuple(_relative(v, "isolation.records")
+                    for v in _string_list(table.get("records", []), "isolation.records"))
+    for pattern in records:
+        used = set(_PLACEHOLDER.findall(pattern))
+        if used != {"session"}:
+            raise ProfileError(
+                f"Profile {name}: isolation.records entries need {{session}} and "
+                "no other placeholder."
+            )
+    record_forbid = _string_list(table.get("record_forbid", []), "isolation.record_forbid")
+    if any(not m for m in record_forbid):
+        raise ProfileError(f"Profile {name}: isolation.record_forbid has an empty marker.")
+    if bool(records) != bool(record_forbid):
+        raise ProfileError(
+            f"Profile {name}: isolation.records and isolation.record_forbid go together."
+        )
+    if records and session.source == "none":
+        raise ProfileError(f"Profile {name}: isolation.records needs a [session] source.")
+    return Isolation(home=Path(home), forbid=forbid, ignore=ignore,
+                     records=records, record_forbid=record_forbid)
+
+
+# ---------------------------------------------------------------- isolation
+
+
+def _forbidden_entries(root: Path, forbid: tuple[str, ...],
+                       ignore: tuple[str, ...]) -> list[str]:
+    """Relative paths under root named in forbid, never following links."""
+    found = []
+    skip = {Path(i) for i in ignore}
+    for current, dirs, files in os.walk(root, followlinks=False):
+        rel = Path(current).relative_to(root)
+        dirs[:] = sorted(d for d in dirs if rel / d not in skip)
+        for entry in (*dirs, *files):
+            if entry in forbid:
+                found.append(str(rel / entry))
+    return sorted(found)
+
+
+def isolation_problems(iso: Isolation, workdir: Path | None = None) -> list[str]:
+    """What would make a turn under this isolation fail before it starts."""
+    if not iso.home.is_dir():
+        return [f"isolation home does not exist: {iso.home}"]
+    problems = []
+    if os.name == "posix" and iso.home.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        problems.append(f"isolation home is writable by other users: {iso.home}")
+    for rel in _forbidden_entries(iso.home, iso.forbid, iso.ignore):
+        problems.append(f"instruction file in isolation home: {rel}")
+    if workdir is not None and workdir.is_dir():
+        for rel in _forbidden_entries(workdir, iso.forbid, ()):
+            problems.append(f"instruction file in working directory: {rel}")
+    return problems
+
+
+def verify_session_record(iso: Isolation, session: str | None) -> None:
+    """The CLI's own record of this session must show no injected instructions."""
+    if not iso.records:
+        return
+    if session is None or not _SESSION_ID.match(session):
+        raise InstructionLeak("isolation: no usable session id to check the record")
+    paths: set[Path] = set()
+    for pattern in iso.records:
+        resolved = pattern.replace("{session}", glob.escape(session))
+        paths.update(Path(p) for p in glob.glob(str(iso.home / resolved)))
+    if not paths:
+        raise InstructionLeak(f"isolation: no session record found for {session}")
+    for path in sorted(paths):
+        data = path.read_bytes()
+        hits = [m for m in iso.record_forbid if m.encode("utf-8") in data]
+        if hits:
+            raise InstructionLeak(
+                f"isolation: session {session} loaded host instructions "
+                f"(markers {hits} in {path.name}); reply discarded"
+            )
 
 
 # --------------------------------------------------------------- invocation
@@ -532,6 +684,10 @@ def run(
     killed before the interruption propagates.
     """
     workdir = Path(os.path.abspath(workdir))
+    if profile.isolation is not None:
+        problems = isolation_problems(profile.isolation, workdir)
+        if problems:
+            raise InstructionLeak(f"{profile.name}: " + "; ".join(problems))
     scratch = Path(tempfile.mkdtemp(prefix="quorumgit-adapter-"))
     out_file = scratch / "reply.txt" if profile.result.source == "out_file" else None
     argv = build_argv(profile, workdir=workdir, session=session, out_file=out_file)
@@ -580,6 +736,8 @@ def run(
         if out_file is not None and out_file.is_file():
             out_text = out_file.read_text(encoding="utf-8", errors="replace")
         text, new_session = parse_output(profile, stdout, out_file_text=out_text)
+        if profile.isolation is not None:
+            verify_session_record(profile.isolation, new_session or session)
         return AdapterResult(
             text=text,
             native_session=new_session or session,
@@ -618,6 +776,8 @@ def check(profile: Profile) -> list[str]:
                 f"env.set {key} looks like a credential; profiles must not hold "
                 "secrets — supply them to the dispatcher's environment instead"
             )
+    if profile.isolation is not None:
+        problems.extend(isolation_problems(profile.isolation))
     return problems
 
 
@@ -625,13 +785,16 @@ __all__ = [
     "AdapterError",
     "AdapterResult",
     "AdapterTimeout",
+    "InstructionLeak",
     "InvocationFailed",
+    "Isolation",
     "Profile",
     "ProfileError",
     "SessionLost",
     "build_argv",
     "build_env",
     "check",
+    "isolation_problems",
     "kill_group",
     "kill_process_group",
     "list_profiles",
@@ -641,4 +804,5 @@ __all__ = [
     "probe",
     "profiles_dir",
     "run",
+    "verify_session_record",
 ]
