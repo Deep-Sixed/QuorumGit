@@ -328,6 +328,9 @@ def test_documented_example_profiles_are_valid(path, tmp_path):
     replacement = f"executable = '{sys.executable}'"
     text = re.sub(r"(?m)^executable = .*$", lambda _: replacement,  # literal: no escapes
                   path.read_text(encoding="utf-8"))
+    # So is the program that reports the CLI version.
+    text = re.sub(r'(?m)^version_command = \["[^"]*"',
+                  lambda _: f"version_command = ['{sys.executable}'", text)
     if os.name != "posix":
         # Isolation homes are POSIX placeholders too.
         text = text.replace("/home/USER", tmp_path.as_posix())
