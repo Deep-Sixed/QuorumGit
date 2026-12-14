@@ -687,7 +687,8 @@ def run(
     if profile.isolation is not None:
         problems = isolation_problems(profile.isolation, workdir)
         if problems:
-            raise InstructionLeak(f"{profile.name}: " + "; ".join(problems))
+            more = f"; and {len(problems) - 5} more" if len(problems) > 5 else ""
+            raise InstructionLeak(f"{profile.name}: " + "; ".join(problems[:5]) + more)
     scratch = Path(tempfile.mkdtemp(prefix="quorumgit-adapter-"))
     out_file = scratch / "reply.txt" if profile.result.source == "out_file" else None
     argv = build_argv(profile, workdir=workdir, session=session, out_file=out_file)

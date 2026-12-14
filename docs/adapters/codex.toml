@@ -43,17 +43,20 @@ timeout_seconds = 600
 # exec                       non-interactive run, prompt from stdin ("-")
 # --json                     JSON-lines events; the session id is in thread.started
 # --skip-git-repo-check      rooms run in a plain working directory
+# --disable plugins          otherwise Codex downloads a plugin cache, with its own
+#                            skills and AGENTS.md, into CODEX_HOME on first use
+#                            (verified on 0.177.4; [isolation] then refuses turns)
 # sandbox_mode read-only     no writes, enforced by the Codex sandbox
 # approval_policy never      never stop to ask for approval
 # -o {out_file}              the authoritative final reply (absolute path; Codex
 #                            refuses paths containing "..")
 new_session_args = [
-    "exec", "--json", "--skip-git-repo-check",
+    "exec", "--json", "--skip-git-repo-check", "--disable", "plugins",
     "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
     "-o", "{out_file}", "-C", "{workdir}", "-",
 ]
 resume_args = [
-    "exec", "resume", "{session}", "--json", "--skip-git-repo-check",
+    "exec", "resume", "{session}", "--json", "--skip-git-repo-check", "--disable", "plugins",
     "-c", 'sandbox_mode="read-only"', "-c", 'approval_policy="never"',
     "-o", "{out_file}", "-",
 ]

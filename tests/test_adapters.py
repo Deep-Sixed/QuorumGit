@@ -572,3 +572,13 @@ def test_check_reports_missing_or_shared_isolation_home(cfg, tmp_path):
         home.mkdir()
         os.chmod(home, 0o777)
         assert any("writable by other users" in p for p in adapters.check(profile))
+
+
+def test_many_instruction_files_are_summarized(cfg, workdir, iso_home):
+    for n in range(8):
+        (iso_home / f"plugin-{n}").mkdir()
+        (iso_home / f"plugin-{n}" / "AGENTS.md").write_text("x", encoding="utf-8")
+    profile = _install(cfg, "iso", _isolated_text(iso_home))
+    with pytest.raises(adapters.InstructionLeak, match="and 3 more$"):
+        adapters.run(profile, "hello", workdir=workdir)
+
