@@ -81,4 +81,13 @@ home = "/home/USER/.quorumgit/profiles/codex/home"
 forbid = ["AGENTS.md", "AGENTS.override.md", "SKILL.md", "config.toml"]
 ignore = ["skills/.system"]
 records = ["sessions/*/*/*/rollout-*-{session}.jsonl"]
-record_forbid = ["# AGENTS.md instructions for", "<user_instructions>"]
+# Codex 0.177.4 writes loaded instructions into the rollout as a user message
+# "# AGENTS.md instructions" + "<INSTRUCTIONS>" and as world state
+# "agents_md":{"text":...}; a clean session has only "agents_md":{}. The
+# markers are matched against the raw JSONL, so none may contain a newline.
+record_forbid = [
+    "# AGENTS.md instructions",
+    "<INSTRUCTIONS>",
+    "<user_instructions>",
+    '"agents_md":{"text"',
+]
