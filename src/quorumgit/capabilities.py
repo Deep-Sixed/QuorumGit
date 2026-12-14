@@ -30,7 +30,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-import os
+import platform
 import re
 import subprocess
 import time
@@ -352,7 +352,7 @@ def probe_capabilities(profile: Profile, workdir: Path,
             "quorumgit_version": __version__,
             "profile_sha256": _profile_sha256(profile),
             "executable": profile.executable,
-            "host": os.uname().nodename if hasattr(os, "uname") else None,
+            "host": platform.node() or None,
         },
         "cli_version": version,
         "model": {"requested": observe.requested_model, "observed": model,
