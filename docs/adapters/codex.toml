@@ -91,3 +91,38 @@ record_forbid = [
     "<user_instructions>",
     '"agents_md":{"text"',
 ]
+
+# What the CLI reports about each turn, for `quorumgit adapter capabilities`
+# (verified on 0.177.4, 2026-12-14). The event stream reports only running
+# totals for the thread (turn.completed); the model, the effort and the
+# per-turn counts are in the rollout. input_tokens includes the cached
+# tokens (cached_input_tokens is part of it). On 0.177.4 the rollout records
+# reasoning_effort as null when none is configured, so effort is unavailable.
+[observe]
+version_command = ["/usr/local/bin/codex", "--version"]
+
+[observe.model]
+source = "record"
+path = "$.payload.model"
+match = { type = "turn_context" }
+
+[observe.effort]
+source = "record"
+path = "$.payload.thread_settings.collaboration_mode.settings.reasoning_effort"
+match = { type = "event_msg", "payload.type" = "thread_settings_applied" }
+
+[observe.tokens.turn]
+source = "record"
+match = { type = "token_usage_record" }
+input = "$.payload.turn_token_usage.input_tokens"
+output = "$.payload.turn_token_usage.output_tokens"
+cache_read = "$.payload.turn_token_usage.cached_input_tokens"
+cache_write = "$.payload.turn_token_usage.cache_write_input_tokens"
+
+[observe.tokens.session]
+source = "stdout_jsonl"
+match = { type = "turn.completed" }
+input = "$.usage.input_tokens"
+output = "$.usage.output_tokens"
+cache_read = "$.usage.cached_input_tokens"
+cache_write = "$.usage.cache_write_input_tokens"

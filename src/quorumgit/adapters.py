@@ -49,6 +49,19 @@ Profile format::
     records = ["sessions/*/*-{session}.jsonl"]   # optional: the session record, under home
     record_forbid = ["<user_instructions>"]      # what must never appear in that record
 
+    [observe]                                    # optional: see capabilities.py
+    version_command = ["/abs/cli", "--version"]
+    requested_model = "model-name"               # optional: what the args ask for
+    requested_effort = "medium"                  # optional
+    [observe.model]                              # also [observe.effort]
+    source = "record"                            # stdout_json | stdout_jsonl | record
+    path = "$.payload.model"                     # "*" matches any one key
+    match = { type = "context", "payload.kind" = "x" }   # event streams only
+    [observe.tokens.turn]                        # counts for this turn only
+    source = "stdout_json"                       # also [observe.tokens.session]:
+    input = "$.usage.input"                      # running totals for the session
+    output = "$.usage.output"                    # cache_read, cache_write too
+
 Argument placeholders: ``{workdir}``, ``{session}`` (``resume_args`` only),
 and ``{out_file}`` (required somewhere in the arguments when
 ``result.source = "out_file"``). Any other ``{...}`` is an error. Arguments
@@ -70,6 +83,9 @@ QuorumGit then checks it on every turn, failing closed:
 
 These checks find known instruction sources by name and marker; they are
 requalified per CLI version. They do not confine tools.
+
+``[observe]`` never affects a turn: it is read only by capability probes
+(``quorumgit adapter capabilities``, :mod:`quorumgit.capabilities`).
 """
 
 from __future__ import annotations
@@ -146,6 +162,33 @@ class Isolation:
 
 
 @dataclass(frozen=True)
+class Observed:
+    """Where one reported value is: in the output, or in the session record."""
+    source: str
+    path: str
+    match: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Counters:
+    """Where one set of token counters is, and what the profile says they count."""
+    source: str
+    fields: Mapping[str, str]
+    match: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Observe:
+    version_command: tuple[str, ...] = ()
+    requested_model: str | None = None
+    requested_effort: str | None = None
+    model: Observed | None = None
+    effort: Observed | None = None
+    turn_tokens: Counters | None = None
+    session_tokens: Counters | None = None
+
+
+@dataclass(frozen=True)
 class Profile:
     name: str
     executable: str
@@ -160,6 +203,7 @@ class Profile:
     session_lost_markers: tuple[str, ...]
     source_path: Path | None = None
     isolation: Isolation | None = None
+    observe: Observe | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +212,7 @@ class AdapterResult:
     native_session: str | None
     returncode: int
     seconds: float
+    stdout: str = field(default="", repr=False, compare=False)
 
 
 # ------------------------------------------------------------------ loading
@@ -258,7 +303,8 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
     except tomllib.TOMLDecodeError as exc:
         raise ProfileError(f"Profile {name}: invalid TOML: {exc}") from exc
     allowed = {"executable", "new_session_args", "resume_args", "timeout_seconds",
-               "prompt", "env", "result", "session", "session_lost", "isolation"}
+               "prompt", "env", "result", "session", "session_lost", "isolation",
+               "observe"}
     unknown = set(data) - allowed
     if unknown:
         raise ProfileError(f"Profile {name}: unknown keys {sorted(unknown)}")
@@ -338,6 +384,10 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
         _isolation(name, data["isolation"], env_set, session)
         if "isolation" in data else None
     )
+    observe = (
+        _observe(name, data["observe"], isolation)
+        if "observe" in data else None
+    )
 
     return Profile(
         name=name,
@@ -353,6 +403,7 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
         session_lost_markers=markers,
         source_path=source_path,
         isolation=isolation,
+        observe=observe,
     )
 
 
@@ -408,6 +459,99 @@ def _isolation(name: str, table: Any, env_set: Mapping[str, str],
                      records=records, record_forbid=record_forbid)
 
 
+OBSERVE_SOURCES = ("stdout_json", "stdout_jsonl", "record")
+TOKEN_FIELDS = ("input", "output", "cache_read", "cache_write")
+# Like a result path, plus "*" for one level of keys a CLI names after
+# something variable (a model, say). Every match must agree.
+_OBSERVE_PATH = re.compile(r"^\$(\.([A-Za-z_][A-Za-z0-9_-]*|\*))+$")
+_MATCH_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
+
+
+def _observe_path(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not _OBSERVE_PATH.match(value):
+        raise ProfileError(f"{key} must be a path like $.a.b or $.a.*.b")
+    return value
+
+
+def _observe_source(name: str, table: Mapping[str, Any], key: str,
+                    isolation: Isolation | None) -> tuple[str, dict[str, Any]]:
+    source = table.get("source")
+    if source not in OBSERVE_SOURCES:
+        raise ProfileError(f"Profile {name}: {key}.source must be one of {OBSERVE_SOURCES}.")
+    if source == "record" and (isolation is None or not isolation.records):
+        raise ProfileError(
+            f"Profile {name}: {key}.source = \"record\" needs isolation.records."
+        )
+    match = table.get("match", {})
+    if not isinstance(match, dict) or not all(
+        isinstance(k, str) and _MATCH_KEY.match(k)
+        and isinstance(v, (str, int, bool)) for k, v in match.items()
+    ):
+        raise ProfileError(
+            f"Profile {name}: {key}.match must map field paths (a.b) to plain values."
+        )
+    if match and source == "stdout_json":
+        raise ProfileError(f"Profile {name}: {key}.match is for event streams only.")
+    return source, dict(match)
+
+
+def _observed(name: str, table: Any, key: str, isolation: Isolation | None) -> Observed:
+    if not isinstance(table, dict) or set(table) - {"source", "path", "match"}:
+        raise ProfileError(f"Profile {name}: {key} takes source, path and match.")
+    source, match = _observe_source(name, table, key, isolation)
+    return Observed(source=source, path=_observe_path(table.get("path"), f"{key}.path"),
+                    match=match)
+
+
+def _counters(name: str, table: Any, key: str, isolation: Isolation | None) -> Counters:
+    if not isinstance(table, dict) or set(table) - {"source", "match", *TOKEN_FIELDS}:
+        raise ProfileError(
+            f"Profile {name}: {key} takes source, match and {', '.join(TOKEN_FIELDS)}."
+        )
+    source, match = _observe_source(name, table, key, isolation)
+    fields = {f: _observe_path(table[f], f"{key}.{f}") for f in TOKEN_FIELDS if f in table}
+    if not fields:
+        raise ProfileError(f"Profile {name}: {key} names no counter.")
+    return Counters(source=source, fields=fields, match=match)
+
+
+def _observe(name: str, table: Any, isolation: Isolation | None) -> Observe:
+    if not isinstance(table, dict):
+        raise ProfileError(f"Profile {name}: [observe] must be a table.")
+    unknown = set(table) - {"version_command", "requested_model", "requested_effort",
+                            "model", "effort", "tokens"}
+    if unknown:
+        raise ProfileError(f"Profile {name}: [observe] has unknown keys {sorted(unknown)}")
+    version = _string_list(table.get("version_command", []), "observe.version_command")
+    if version and not os.path.isabs(version[0]):
+        raise ProfileError(
+            f"Profile {name}: observe.version_command must start with an absolute path."
+        )
+    requested = {}
+    for key in ("requested_model", "requested_effort"):
+        value = table.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ProfileError(f"Profile {name}: observe.{key} must be a non-empty string.")
+        requested[key] = value
+    tokens = table.get("tokens", {})
+    if not isinstance(tokens, dict) or set(tokens) - {"turn", "session"}:
+        raise ProfileError(f"Profile {name}: [observe.tokens] takes only turn and session.")
+    return Observe(
+        version_command=version,
+        requested_model=requested["requested_model"],
+        requested_effort=requested["requested_effort"],
+        model=(_observed(name, table["model"], "observe.model", isolation)
+               if "model" in table else None),
+        effort=(_observed(name, table["effort"], "observe.effort", isolation)
+                if "effort" in table else None),
+        turn_tokens=(_counters(name, tokens["turn"], "observe.tokens.turn", isolation)
+                     if "turn" in tokens else None),
+        session_tokens=(_counters(name, tokens["session"], "observe.tokens.session",
+                                  isolation)
+                        if "session" in tokens else None),
+    )
+
+
 # ---------------------------------------------------------------- isolation
 
 
@@ -440,19 +584,27 @@ def isolation_problems(iso: Isolation, workdir: Path | None = None) -> list[str]
     return problems
 
 
+def session_record_paths(iso: Isolation, session: str) -> list[Path]:
+    """The files the CLI keeps this session's record in, under its home."""
+    if not _SESSION_ID.match(session):
+        return []
+    paths: set[Path] = set()
+    for pattern in iso.records:
+        resolved = pattern.replace("{session}", glob.escape(session))
+        paths.update(Path(p) for p in glob.glob(str(iso.home / resolved)))
+    return sorted(paths)
+
+
 def verify_session_record(iso: Isolation, session: str | None) -> None:
     """The CLI's own record of this session must show no injected instructions."""
     if not iso.records:
         return
     if session is None or not _SESSION_ID.match(session):
         raise InstructionLeak("isolation: no usable session id to check the record")
-    paths: set[Path] = set()
-    for pattern in iso.records:
-        resolved = pattern.replace("{session}", glob.escape(session))
-        paths.update(Path(p) for p in glob.glob(str(iso.home / resolved)))
+    paths = session_record_paths(iso, session)
     if not paths:
         raise InstructionLeak(f"isolation: no session record found for {session}")
-    for path in sorted(paths):
+    for path in paths:
         data = path.read_bytes()
         hits = [m for m in iso.record_forbid if m.encode("utf-8") in data]
         if hits:
@@ -744,6 +896,7 @@ def run(
             native_session=new_session or session,
             returncode=proc.returncode,
             seconds=round(time.monotonic() - started, 3),
+            stdout=stdout,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -800,9 +953,12 @@ __all__ = [
     "AdapterError",
     "AdapterResult",
     "AdapterTimeout",
+    "Counters",
     "InstructionLeak",
     "InvocationFailed",
     "Isolation",
+    "Observe",
+    "Observed",
     "Profile",
     "ProfileError",
     "SessionLost",
@@ -819,5 +975,6 @@ __all__ = [
     "probe",
     "profiles_dir",
     "run",
+    "session_record_paths",
     "verify_session_record",
 ]

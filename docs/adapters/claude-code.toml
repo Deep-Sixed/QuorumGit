@@ -86,3 +86,35 @@ record_forbid = [
     "Codebase and user instructions are shown below",
     "These instructions OVERRIDE any default behavior",
 ]
+
+# What the CLI reports about each turn, for `quorumgit adapter capabilities`
+# (verified on 2.1.346, 2026-12-14). The reply JSON has `usage` for this
+# invocation only and `modelUsage.<model>` with running totals for the
+# session; the session record has the effort on each assistant message.
+# No model or effort is requested here, so the CLI default runs and the
+# probe reports what that was.
+[observe]
+version_command = ["/usr/local/bin/claude", "--version"]
+
+[observe.model]
+source = "stdout_json"
+path = "$.modelUsage.*.canonicalModel"
+
+[observe.effort]
+source = "record"
+path = "$.effort"
+match = { type = "assistant" }
+
+[observe.tokens.turn]
+source = "stdout_json"
+input = "$.usage.input_tokens"
+output = "$.usage.output_tokens"
+cache_read = "$.usage.cache_read_input_tokens"
+cache_write = "$.usage.cache_creation_input_tokens"
+
+[observe.tokens.session]
+source = "stdout_json"
+input = "$.modelUsage.*.inputTokens"
+output = "$.modelUsage.*.outputTokens"
+cache_read = "$.modelUsage.*.cacheReadInputTokens"
+cache_write = "$.modelUsage.*.cacheCreationInputTokens"

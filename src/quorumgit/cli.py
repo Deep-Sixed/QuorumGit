@@ -16,6 +16,7 @@ from . import (
     __version__,
     adapters,
     audit,
+    capabilities,
     config,
     dispatcher,
     gate,
@@ -741,6 +742,49 @@ def cmd_adapter_probe(args, cfg) -> int:
     return 0
 
 
+def cmd_adapter_capabilities(args, cfg) -> int:
+    """Probe what a profile's CLI reports: model, effort, sessions, counters."""
+    profile = adapters.load_profile(cfg, args.name)
+    problems = adapters.check(profile)
+    if problems:
+        for problem in problems:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        return 1
+    snapshot = capabilities.probe_capabilities(
+        profile, cfg.data_dir / "rooms" / "_probe")
+    if args.json:
+        print(json.dumps(snapshot, indent=2, sort_keys=True))
+        return 1 if snapshot["problems"] else 0
+
+    def shown(value: dict) -> str:
+        if value["status"] != "observed":
+            return "unavailable"
+        return f"{value['value']} ({value['method']})"
+
+    print(f"profile {profile.name}: probed {snapshot['probed_at']}")
+    print(f"  cli version: {shown(snapshot['cli_version'])}")
+    for key in ("model", "effort"):
+        item = snapshot[key]
+        print(f"  {key}: requested {item['requested'] or '(CLI default)'}; "
+              f"observed {shown(item['observed'])}; {item['check']}")
+    sess = snapshot["session"]
+    print(f"  session: reported {sess['reported']}; resumed {sess['resumed']}; "
+          f"same id on resume {sess['resume_keeps_id']}")
+    for counter in snapshot["tokens"].values():
+        print(f"  tokens per {counter['scope']} ({counter['method']}): "
+              f"{counter['semantics']}, verified {counter['semantics_verified']}")
+        for n, turn in enumerate(counter["turns"], start=1):
+            print(f"    turn {n}: " + ", ".join(
+                f"{k}={v['value'] if v['status'] == 'observed' else 'unavailable'}"
+                for k, v in turn.items()))
+    for note in snapshot["notes"]:
+        print(f"  note: {note}")
+    for problem in snapshot["problems"]:
+        print(f"  PROBLEM: {problem}")
+    print("  ok" if not snapshot["problems"] else f"  {len(snapshot['problems'])} problem(s)")
+    return 1 if snapshot["problems"] else 0
+
+
 def cmd_adapter_check(args, cfg) -> int:
     """Validate an installed profile and show what it would run. Never runs it."""
     profile = adapters.load_profile(cfg, args.name)
@@ -1132,6 +1176,13 @@ def build_parser() -> argparse.ArgumentParser:
         lambda sp: sp.add_argument("name"), parent=adapter)
     add("probe", cmd_adapter_probe,
         lambda sp: sp.add_argument("name"), parent=adapter)
+
+    def _capabilities_args(sp):
+        sp.add_argument("name")
+        sp.add_argument("--json", action="store_true",
+                        help="print the capability snapshot as JSON")
+
+    add("capabilities", cmd_adapter_capabilities, _capabilities_args, parent=adapter)
 
     task = sub.add_parser("task").add_subparsers(dest="sub", required=True)
     add("add", cmd_task_add, lambda sp: (

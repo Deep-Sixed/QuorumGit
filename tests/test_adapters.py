@@ -337,6 +337,11 @@ def test_documented_example_profiles_are_valid(path, tmp_path):
     assert profile.env_unset, "examples must drop provider API keys"
     # Every example runs in its own home and checks its session record.
     assert profile.isolation is not None and profile.isolation.records
+    # Every example says where its CLI reports its version and token counters,
+    # both per turn and per session, so the counter semantics can be verified.
+    observe = profile.observe
+    assert observe is not None and observe.version_command
+    assert observe.turn_tokens is not None and observe.session_tokens is not None
 
 
 def test_cli_adapter_list_and_check(cfg):
