@@ -144,6 +144,15 @@ def test_nonzero_exit_is_a_failure_with_stderr(cfg, workdir):
         adapters.run(profile, "x", workdir=workdir)
 
 
+def test_nonzero_exit_with_empty_stderr_reports_stdout(cfg, workdir):
+    # A CLI in JSON mode that reports its error on stdout (alert 1 on Friday:
+    # an exhausted usage limit, recorded as "exited 1: " with no cause).
+    profile = _install(cfg, "fake-jsonfail", _profile_text("jsonfail"))
+    with pytest.raises(adapters.InvocationFailed,
+                       match=r"exited 1: \(stdout\) .*usage limit reached"):
+        adapters.run(profile, "x", workdir=workdir)
+
+
 def test_lost_session_is_distinguished_from_failure(cfg, workdir):
     profile = _install(cfg, "fake-lost", _profile_text(
         "lost", extra='[session_lost]\nstderr_contains = ["no session found"]'))
@@ -326,9 +335,8 @@ def test_documented_example_profiles_are_valid(path, tmp_path):
     assert profile.resume_args is not None
     assert profile.session_lost_markers
     assert profile.env_unset, "examples must drop provider API keys"
-    if path.stem != "claude-code":
-        # Its example isolates with CLI flags; the others need a home directory.
-        assert profile.isolation is not None and profile.isolation.records
+    # Every example runs in its own home and checks its session record.
+    assert profile.isolation is not None and profile.isolation.records
 
 
 def test_cli_adapter_list_and_check(cfg):

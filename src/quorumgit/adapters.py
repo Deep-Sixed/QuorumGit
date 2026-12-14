@@ -731,7 +731,7 @@ def run(
                                            for m in profile.session_lost_markers):
                 raise SessionLost(f"{profile.name}: session {session} no longer exists.")
             raise InvocationFailed(
-                f"{profile.name} exited {proc.returncode}: {stderr.strip()[-500:]}"
+                f"{profile.name} exited {proc.returncode}: {_failure_detail(stderr, stdout)}"
             )
         out_text = None
         if out_file is not None and out_file.is_file():
@@ -747,6 +747,20 @@ def run(
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _failure_detail(stderr: str, stdout: str) -> str:
+    """The end of what a failed program said: stderr, else stdout.
+
+    Some CLIs in JSON output mode report errors (an exhausted usage limit, a
+    refused login) on stdout and leave stderr empty; dropping stdout then
+    leaves an alert with no cause at all.
+    """
+    if stderr.strip():
+        return stderr.strip()[-500:]
+    if stdout.strip():
+        return "(stdout) " + stdout.strip()[-500:]
+    return "(no output)"
 
 
 PROBE_PROMPT = "Reply with exactly the word OK and nothing else."
