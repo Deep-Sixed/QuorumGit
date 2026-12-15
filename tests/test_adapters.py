@@ -1125,6 +1125,25 @@ def test_b01_mixed_null_missing_and_duplicate_key_session_ids_rejected(cfg, iso_
     with pytest.raises(adapters.InstructionLeak, match="duplicate JSON key"):
         adapters.parse_output(p_json, dup_json, out_file_text=None)
 
+    # Oversized numeric session id (> Python's 4,300-digit int limit) must fail closed,
+    # never be silently discarded as an interleaved non-JSON line.
+    huge_int = "1" * 4301
+    huge_jsonl = (
+        f'{{"type": "thread.started", "thread_id": {huge_int}}}\n'
+        '{"type": "thread.started", "thread_id": "s1"}\n'
+        f"{done_line}"
+    )
+    with pytest.raises(adapters.InstructionLeak, match="invalid JSONL event"):
+        adapters.parse_output(p_jsonl, huge_jsonl, out_file_text=None)
+
+    huge_json = (
+        f'{{"result": "ok\\nSTATUS: CONTINUE", "is_error": false, "session_id": {huge_int}}}'
+    )
+    with pytest.raises(adapters.InstructionLeak, match="invalid JSON output"):
+        adapters._extract_session_strict(p_json.session, huge_json)
+    with pytest.raises(adapters.InvocationFailed):
+        adapters.parse_output(p_json, huge_json, out_file_text=None)
+
 
 def test_b02_snapshot_failure_metadata_only_zero_wal_and_rename_rejected(iso_home, monkeypatch):
     conv = iso_home / "conv"

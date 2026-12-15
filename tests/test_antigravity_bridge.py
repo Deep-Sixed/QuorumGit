@@ -216,6 +216,16 @@ def test_b11_bridge_session_lost_exact_id_and_no_sentinel_spoofing(tmp_path):
     assert spoof.stdout == ""
     assert "antigravity-bridge: session_lost:" not in spoof.stderr
 
+    # Malformed stdout carrying the sentinel text in a duplicate key must NOT forge SessionLost.
+    fake_key_spoof = _make_fake_agy(
+        tmp_path,
+        'print(\'{"antigravity-bridge: session_lost:":1,"antigravity-bridge: session_lost:":2}\')',
+    )
+    key_spoof = _run_bridge(fake_key_spoof, ["--conversation", "abc-1"])
+    assert key_spoof.returncode == 1
+    assert key_spoof.stdout == ""
+    assert "antigravity-bridge: session_lost:" not in key_spoof.stderr
+
     # Exact requested id missing still emits the sentinel.
     fake_exact = _make_fake_agy(
         tmp_path,
@@ -252,3 +262,23 @@ def test_copilot_b1_bridge_accepts_unicode_line_separators(tmp_path):
     assert res.returncode == 0, res.stderr
     out = json.loads(res.stdout)
     assert out == {"response": "hi\u2028there\u0085ok", "conversation_id": "c1"}
+
+
+def test_bridge_rejects_bare_cr_as_jsonl_boundary_and_accepts_crlf(tmp_path):
+    # Bare CR must NOT be translated into a JSONL record boundary.
+    fake_bare_cr = _make_fake_agy(
+        tmp_path,
+        'sys.stdout.buffer.write(b\'{}\\r{"event":"result","result":{"status":"SUCCESS","response":"x","conversation_id":"ok"}}\')\nsys.stdout.buffer.flush()',
+    )
+    bare = _run_bridge(fake_bare_cr, [])
+    assert bare.returncode != 0
+    assert bare.stdout == ""
+
+    # Standard CRLF boundaries remain accepted.
+    fake_crlf = _make_fake_agy(
+        tmp_path,
+        'sys.stdout.buffer.write(b\'{"event":"progress"}\\r\\n{"event":"result","result":{"status":"SUCCESS","response":"ok","conversation_id":"c1"}}\\r\\n\')\nsys.stdout.buffer.flush()',
+    )
+    crlf = _run_bridge(fake_crlf, [])
+    assert crlf.returncode == 0, crlf.stderr
+    assert json.loads(crlf.stdout) == {"response": "ok", "conversation_id": "c1"}

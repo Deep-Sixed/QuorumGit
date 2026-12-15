@@ -47,7 +47,9 @@ Edit each file:
 
   `adapter check` then fails if an instruction file, directory symlink, or
   unreadable subtree is in that home (regular login-file symlinks such as
-  `auth.json` are permitted). Record inspection is bounded (64 MiB), enforces
+  `auth.json` are permitted; on each turn, working-directory ancestor checks
+  fall back to exact configured `forbid` spellings for execute-only ancestors
+  such as `0711` `/home`). Record inspection is bounded (64 MiB), enforces
   freshness and exact session identity on resume, validates `.jsonl` structure,
   and scans binary SQLite `.db`/`-wal` files as raw UTF-8 bytes; full SQLite
   reconstruction and tool confinement are separate (AC-M2).

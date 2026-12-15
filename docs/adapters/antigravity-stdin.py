@@ -81,13 +81,18 @@ def _is_requested_conversation_not_found(stderr: str, requested_id: str) -> bool
 
 
 def _sanitize_forwarded_stderr(text: str) -> str:
-    """Prevent child stderr from impersonating the bridge's reserved session_lost sentinel."""
+    """Prevent untrusted stderr or error details from impersonating the session_lost sentinel."""
     return re.sub(
         re.escape(_SENTINEL_PREFIX),
         "antigravity-cli-stderr: session_lost_redacted:",
         text,
         flags=re.IGNORECASE,
     )
+
+
+def _emit_error(message: str) -> None:
+    """Write a bridge error to stderr, guaranteeing the reserved sentinel cannot be forged."""
+    print(_sanitize_forwarded_stderr(message), file=sys.stderr)
 
 
 def _requested_conversation(argv: list[str]) -> tuple[str | None, str | None]:
@@ -122,25 +127,27 @@ def main() -> int:
     cli_args = sys.argv[1:]
     requested_id, req_err = _requested_conversation(cli_args[1:])
     if req_err is not None:
-        print(f"antigravity-bridge: {req_err}", file=sys.stderr)
+        _emit_error(f"antigravity-bridge: {req_err}")
         return 2
     prompt = sys.stdin.read()
     if not prompt.strip():
-        print("empty prompt", file=sys.stderr)
+        _emit_error("empty prompt")
         return 2
     message = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
     cmd = [*cli_args, "--input-format", "stream-json", "--output-format", "stream-json"]
+    # Capture raw bytes so Python universal newlines never turn bare CR into a JSONL split.
     proc = subprocess.run(
         cmd,
-        input=message,
-        text=True,
-        encoding="utf-8",
+        input=message.encode("utf-8"),
         capture_output=True,
         check=False,
     )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode:
-        stderr_tail = _sanitize_forwarded_stderr(proc.stderr[-2000:])
-        if requested_id is not None and _is_requested_conversation_not_found(proc.stderr, requested_id):
+        stderr_tail = _sanitize_forwarded_stderr(stderr_text[-2000:])
+        if requested_id is not None and _is_requested_conversation_not_found(
+            stderr_text, requested_id
+        ):
             print(_SESSION_LOST_SENTINEL, file=sys.stderr)
             if stderr_tail:
                 sys.stderr.write(stderr_tail)
@@ -149,46 +156,48 @@ def main() -> int:
                 sys.stderr.write(stderr_tail)
         return proc.returncode
 
+    try:
+        stdout_text = proc.stdout.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        _emit_error(f"antigravity-bridge: non-UTF-8 stdout from CLI: {exc}")
+        return 1
+
     results: list[dict] = []
-    for line_no, raw_line in enumerate(_split_lines(proc.stdout), 1):
-        stripped = raw_line.strip(" \t\r")
+    for line_no, raw_line in enumerate(_split_lines(stdout_text), 1):
+        stripped = raw_line.strip(" \t")
         if not stripped:
             continue
         try:
             event = _loads_strict(stripped)
         except ValueError as exc:
-            print(
-                f"antigravity-bridge: malformed JSON on stream line {line_no}: {exc}",
-                file=sys.stderr,
-            )
+            _emit_error(f"antigravity-bridge: malformed JSON on stream line {line_no}: {exc}")
             return 1
         if not isinstance(event, dict):
-            print(f"antigravity-bridge: non-object stream event on line {line_no}", file=sys.stderr)
+            _emit_error(f"antigravity-bridge: non-object stream event on line {line_no}")
             return 1
         if event.get("event") == "result":
             payload = event.get("result")
             if not isinstance(payload, dict):
-                print("antigravity-bridge: result payload must be a JSON object", file=sys.stderr)
+                _emit_error("antigravity-bridge: result payload must be a JSON object")
                 return 1
             results.append(payload)
 
     if len(results) != 1 or results[0].get("status") != "SUCCESS":
-        print("antigravity-bridge: no single successful result", file=sys.stderr)
+        _emit_error("antigravity-bridge: no single successful result")
         return 1
     result = results[0]
     response = result.get("response")
     conversation_id = result.get("conversation_id")
     if not isinstance(response, str) or not response.strip():
-        print("antigravity-bridge: result response must be a nonblank string", file=sys.stderr)
+        _emit_error("antigravity-bridge: result response must be a nonblank string")
         return 1
     if not isinstance(conversation_id, str) or not _SESSION_ID.fullmatch(conversation_id):
-        print("antigravity-bridge: invalid conversation_id in result", file=sys.stderr)
+        _emit_error("antigravity-bridge: invalid conversation_id in result")
         return 1
     if requested_id is not None and conversation_id != requested_id:
-        print(
+        _emit_error(
             f"antigravity-bridge: resumed conversation_id mismatch "
-            f"(requested {requested_id!r}, got {conversation_id!r})",
-            file=sys.stderr,
+            f"(requested {requested_id!r}, got {conversation_id!r})"
         )
         return 1
     print(json.dumps({"response": response, "conversation_id": conversation_id}))

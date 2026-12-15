@@ -63,7 +63,9 @@ QuorumGit then checks it on every turn, failing closed:
 * before the program starts, the home and the room's working directory must
   hold no file or directory named in ``forbid`` (outside ``ignore``), no
   directory symlinks, no unreadable subtrees, and no inherited forbidden
-  files in ancestor directories of the working directory;
+  files in ancestor directories of the working directory (on execute-only
+  ancestors that cannot be listed, such as ``0711`` ``/home``, ancestor
+  checks fall back to exact configured spellings via ``lstat``);
 * after it finishes, the CLI must report a valid session id matching the
   requested session on resume, and exactly one fresh, regular-file logical
   session record (primary plus optional matching ``-wal`` sidecar) under the
@@ -667,7 +669,15 @@ def _scan_tree(
 
 
 def _scan_workdir_ancestors(workdir: Path, forbid: tuple[str, ...]) -> list[str]:
-    """Non-recursively check ancestor directories of workdir for inherited instruction files."""
+    """Non-recursively check ancestor directories of workdir for inherited instruction files.
+
+    Uses ``os.scandir`` for case-insensitive matching when readable. On execute-only
+    ancestors (e.g. ``chmod 0711 /home`` on hardened Linux hosts) where listing is
+    denied, falls back to exact-spelling ``os.lstat`` for each configured ``forbid``
+    entry (failing closed if ``lstat`` itself raises ``PermissionError``). This
+    preserves compatibility with hardened host layouts at the cost of reduced
+    case-variant detection on non-listable ancestors.
+    """
     problems: list[str] = []
     forbid_folded = {name.casefold() for name in forbid}
     seen: set[Path] = set()
@@ -1305,22 +1315,22 @@ def _json_document(stdout: str) -> Any:
 def _json_document_strict(stdout: str) -> Any:
     try:
         return _loads_strict(stdout)
-    except _StrictJSONError as exc:
-        raise InstructionLeak(
-            f"isolation: ambiguous or nonstandard JSON output: {exc}"
-        ) from exc
-    except ValueError:
+    except json.JSONDecodeError:
         lines = [line for line in _split_jsonl_lines(stdout) if line.strip(" \t\r")]
         if not lines:
             return None
         try:
             return _loads_strict(lines[-1].strip(" \t\r"))
-        except _StrictJSONError as exc:
-            raise InstructionLeak(
-                f"isolation: ambiguous or nonstandard JSON output: {exc}"
-            ) from exc
-        except ValueError:
+        except json.JSONDecodeError:
             return None
+        except ValueError as exc:
+            raise InstructionLeak(
+                f"isolation: ambiguous or invalid JSON output: {exc}"
+            ) from exc
+    except ValueError as exc:
+        raise InstructionLeak(
+            f"isolation: ambiguous or invalid JSON output: {exc}"
+        ) from exc
 
 
 def _jsonl_events(stdout: str) -> list[dict]:
@@ -1346,12 +1356,12 @@ def _jsonl_events_strict(stdout: str) -> list[dict]:
             continue
         try:
             event = _loads_strict(line)
-        except _StrictJSONError as exc:
+        except json.JSONDecodeError:
+            continue  # tolerate genuinely non-JSON interleaved lines
+        except ValueError as exc:
             raise InstructionLeak(
-                f"isolation: ambiguous or nonstandard JSONL event: {exc}"
+                f"isolation: ambiguous or invalid JSONL event: {exc}"
             ) from exc
-        except ValueError:
-            continue  # tolerate interleaved non-JSON lines
         if isinstance(event, dict):
             events.append(event)
     return events
