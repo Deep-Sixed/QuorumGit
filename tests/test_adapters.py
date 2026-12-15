@@ -1726,9 +1726,17 @@ def test_pr51_structural_instruction_attachment_detection_across_serializations(
         adapters.verify_session_record(iso, "sess1")
 
 
-def test_pr51_claude_example_profile_unsets_conflicting_env_vars_and_keeps_oauth():
+def test_pr51_claude_example_profile_unsets_conflicting_env_vars_and_keeps_oauth(tmp_path):
     path = Path(__file__).resolve().parent.parent / "docs" / "adapters" / "claude-code.toml"
-    profile = adapters.parse_profile("claude-code", path.read_text(encoding="utf-8"))
+    replacement = f"executable = '{sys.executable}'"
+    text = re.sub(
+        r"(?m)^executable = .*$",
+        lambda _: replacement,
+        path.read_text(encoding="utf-8"),
+    )
+    if os.name != "posix":
+        text = text.replace("/home/USER", tmp_path.as_posix())
+    profile = adapters.parse_profile("claude-code", text)
     base = {
         "ANTHROPIC_API_KEY": "sk-ant-bad",
         "ANTHROPIC_AUTH_TOKEN": "tok-bad",
