@@ -803,6 +803,14 @@ def _read_record_bounded(
     reject_group_write: bool = True,
 ) -> tuple[bytes, _FileSnap]:
     """Open regular record defensively, read bounded chunks with overlap, verify stability."""
+    st_path_before: os.stat_result | None = None
+    if os.name != "posix":
+        try:
+            st_path_before = os.lstat(path)
+        except OSError as exc:
+            raise InstructionLeak(
+                f"isolation: cannot stat session record {path.name}: {exc}"
+            ) from exc
     flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -880,6 +888,20 @@ def _read_record_bounded(
             raise InstructionLeak(
                 f"isolation: session record vanished during verification: {path.name}"
             ) from exc
+        # On Windows (Python 3.12+), os.lstat().st_ctime_ns reports NTFS ChangeTime
+        # while os.fstat().st_ctime_ns reports CreationTime, so compare fstat-to-fstat
+        # and lstat-to-lstat on non-POSIX while comparing fstat-to-lstat on POSIX.
+        ctime_mismatch = (
+            st_before.st_ctime_ns != st_after.st_ctime_ns
+            or (
+                st_before.st_ctime_ns != st_path.st_ctime_ns
+                if os.name == "posix"
+                else (
+                    st_path_before is not None
+                    and st_path_before.st_ctime_ns != st_path.st_ctime_ns
+                )
+            )
+        )
         if (
             not stat.S_ISREG(st_after.st_mode)
             or _is_reparse_or_symlink(path, st_path)
@@ -891,8 +913,7 @@ def _read_record_bounded(
             or st_path.st_size != total
             or st_before.st_mtime_ns != st_after.st_mtime_ns
             or st_before.st_mtime_ns != st_path.st_mtime_ns
-            or st_before.st_ctime_ns != st_after.st_ctime_ns
-            or st_before.st_ctime_ns != st_path.st_ctime_ns
+            or ctime_mismatch
         ):
             raise InstructionLeak(
                 f"isolation: session record changed during verification: {path.name}"

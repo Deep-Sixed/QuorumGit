@@ -1080,6 +1080,7 @@ def test_qg01_dispatcher_preserves_session_on_identity_mismatch(tmp_path, iso_ho
             assert sessions_after["agent-a"] == "session-new-1"
         finally:
             disp.release()
+            disp.conn.close()
     finally:
         conn.close()
         store.destroy(cfg)
@@ -1382,21 +1383,52 @@ def test_b08_mid_read_in_place_and_replacement_modification_rejected(iso_home, m
     # Atomic path replacement during read is also rejected.
     rec2 = iso_home / "rec-replace.dat"
     rec2.write_bytes(b"ok!")
-    replaced = False
+    if os.name == "posix":
+        replaced = False
 
-    def replace_mid_read(fd: int, n: int) -> bytes:
-        nonlocal replaced
-        chunk = real_read(fd, n)
-        if chunk and not replaced:
-            replaced = True
-            alt = iso_home / "rec-alt.tmp"
-            alt.write_bytes(b"BAD")
-            os.replace(alt, rec2)
-        return chunk
+        def replace_mid_read(fd: int, n: int) -> bytes:
+            nonlocal replaced
+            chunk = real_read(fd, n)
+            if chunk and not replaced:
+                replaced = True
+                alt = iso_home / "rec-alt.tmp"
+                alt.write_bytes(b"BAD")
+                os.replace(alt, rec2)
+            return chunk
 
-    monkeypatch.setattr(os, "read", replace_mid_read)
-    with pytest.raises(adapters.InstructionLeak, match="changed during verification"):
-        adapters.verify_session_record(iso, "replace")
+        monkeypatch.setattr(os, "read", replace_mid_read)
+        with pytest.raises(adapters.InstructionLeak, match="changed during verification"):
+            adapters.verify_session_record(iso, "replace")
+    else:
+        # Windows prevents os.replace over an open handle; verify inode-change detection directly.
+        real_lstat = os.lstat
+        read_happened = False
+
+        class _SwappedInodeStat:
+            def __init__(self, inner: os.stat_result) -> None:
+                self._inner = inner
+                self.st_ino = inner.st_ino + 1
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        def track_read(fd: int, n: int) -> bytes:
+            nonlocal read_happened
+            chunk = real_read(fd, n)
+            if chunk:
+                read_happened = True
+            return chunk
+
+        def swapped_lstat(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if read_happened and Path(path) == rec2:
+                return _SwappedInodeStat(st)
+            return st
+
+        monkeypatch.setattr(os, "read", track_read)
+        monkeypatch.setattr(os, "lstat", swapped_lstat)
+        with pytest.raises(adapters.InstructionLeak, match="changed during verification"):
+            adapters.verify_session_record(iso, "replace")
 
 
 def test_b09_filesystem_errors_wrapped_as_instruction_leak(iso_home, monkeypatch):
