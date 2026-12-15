@@ -109,13 +109,17 @@ def main() -> int:
         print(json.dumps({"result": "quota exhausted", "session_id": session,
                           "is_error": True}))
     elif args.mode == "jsonfail":
-        print(json.dumps({"type": "result", "is_error": True, "session_id": session,
-                          "result": "usage limit reached"}))
+        raw = os.environ.get("FAKE_JSONFAIL_STDOUT")
+        if raw is not None:
+            print(raw)
+        else:
+            print(json.dumps({"type": "result", "is_error": True, "session_id": session,
+                              "result": "usage limit reached"}))
         return 1
     elif args.mode == "noreply":
         print(json.dumps({"session_id": session}))
     elif args.mode == "crash":
-        print("fatal: simulated crash", file=sys.stderr)
+        print(os.environ.get("FAKE_CRASH_STDERR", "fatal: simulated crash"), file=sys.stderr)
         return 3
     elif args.mode == "lost":
         if args.resume:

@@ -1,13 +1,23 @@
 # Example adapter profile: Claude Code CLI, talk mode (read-only discussion).
 #
 # Install as $QUORUMGIT_DATA_DIR/adapters/claude-code.toml (chmod 644, owned by
-# the user running quorumgit) and set `executable` to the output of
-# `command -v claude`. Validated against Claude Code 2.1.332 on 2026-11-30 and
-# requalified against 2.1.346 on 2026-12-14.
+# the user running quorumgit). Before use, edit all three host-specific values:
+#   1. `executable` — set to the output of `command -v claude`.
+#   2. `[env].set.CLAUDE_CONFIG_DIR` — replace `/home/USER` with your actual
+#      absolute home path (parsed literally; `~` and `$HOME` are not expanded).
+#   3. `[isolation].home` — set to the exact same absolute path.
+#
+# Validated against Claude Code 2.1.332 on 2026-11-30 and requalified against
+# 2.1.346 on 2026-12-14.
 #
 # Instruction isolation (see [isolation] below): the CLI runs with its own
-# configuration directory, so the host's ~/.claude (its CLAUDE.md, skills,
-# plugins and settings) is never read. Create it once, readable only by you:
+# configuration directory (`CLAUDE_CONFIG_DIR`) and `--setting-sources ""`.
+# Verified on 2.1.346: with both in place, host `~/.claude` instruction files
+# (CLAUDE.md), settings, plugins, and skills were not loaded. Note that if you
+# use the optional `.credentials.json` symlink below, the CLI deliberately reads
+# that linked credential file from `~/.claude`; use `CLAUDE_CODE_OAUTH_TOKEN`
+# instead to keep the isolated home completely free of host `~/.claude` links.
+# Create the isolated home once, readable only by you:
 #
 #     mkdir -p ~/.quorumgit/profiles/claude-code/home
 #     chmod 700 ~/.quorumgit/profiles/claude-code/home
@@ -16,13 +26,14 @@
 #
 # - Preferred: a long-lived token from `claude setup-token`, supplied to the
 #   dispatcher's environment as CLAUDE_CODE_OAUTH_TOKEN. The isolated home then
-#   holds no credential at all.
-# - Or link the host login into the home:
+#   holds no credential or link into `~/.claude` at all.
+# - Or link the host login file into the isolated home:
 #       ln -s ~/.claude/.credentials.json ~/.quorumgit/profiles/claude-code/home/
-#   Verified to work on 2.1.346 for single turns. Not verified: what happens
-#   when the CLI refreshes the login through the link. If it replaces the link
-#   with a file, the host's own login may stop working. Use the token for
-#   unattended runs.
+#   Verified to work on 2.1.346 for single turns (`adapter check` permits
+#   regular-file login symlinks and does not flag them as credentials). Not
+#   verified: what happens when the CLI refreshes the login through the link.
+#   If it replaces the link with a file, the host's own login may stop working.
+#   Use `CLAUDE_CODE_OAUTH_TOKEN` for unattended runs.
 #
 # Never put a credential in this file.
 
@@ -55,8 +66,19 @@ resume_args = [
 ]
 
 [env]
-# Removed so the subscription login is used even if a key is in the environment.
-unset = ["ANTHROPIC_API_KEY"]
+# Removed so the subscription login is used against Anthropic directly even if
+# API keys, alternate auth tokens, custom endpoints, or cloud-provider backends
+# are present in the inherited environment. CLAUDE_CODE_OAUTH_TOKEN is preserved.
+unset = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+]
+# Replace `/home/USER` with your actual absolute home path (must match [isolation].home).
 set = { CLAUDE_CONFIG_DIR = "/home/USER/.quorumgit/profiles/claude-code/home" }
 
 [result]
@@ -72,6 +94,7 @@ path = "$.session_id"
 stderr_contains = ["No conversation found with session ID"]
 
 [isolation]
+# Replace `/home/USER` with your actual absolute home path (must match CLAUDE_CONFIG_DIR).
 home = "/home/USER/.quorumgit/profiles/claude-code/home"
 forbid = [
     "CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "SKILL.md",
@@ -80,6 +103,8 @@ forbid = [
 # The CLI keeps one JSON-lines record per session under projects/<workdir>/.
 # When it loads an instruction file, the record holds an "instructions"
 # attachment and the text it wraps the file in (verified on 2.1.346).
+# QuorumGit's JSONL verifier also detects decoded `"type": "instructions"`
+# attachments structurally regardless of whitespace or JSON string escaping.
 records = ["projects/*/{session}.jsonl"]
 record_forbid = [
     '"type":"instructions"',

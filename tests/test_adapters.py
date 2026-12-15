@@ -144,13 +144,17 @@ def test_nonzero_exit_is_a_failure_with_stderr(cfg, workdir):
         adapters.run(profile, "x", workdir=workdir)
 
 
-def test_nonzero_exit_with_empty_stderr_reports_stdout(cfg, workdir):
+def test_nonzero_exit_with_empty_stderr_reports_sanitized_classification(cfg, workdir):
     # A CLI in JSON mode that reports its error on stdout (alert 1 on Friday:
     # an exhausted usage limit, recorded as "exited 1: " with no cause).
     profile = _install(cfg, "fake-jsonfail", _profile_text("jsonfail"))
-    with pytest.raises(adapters.InvocationFailed,
-                       match=r"exited 1: \(stdout\) .*usage limit reached"):
+    with pytest.raises(
+        adapters.InvocationFailed,
+        match=r"exited 1: usage_limit: quota exhausted or usage limit reached",
+    ) as exc_info:
         adapters.run(profile, "x", workdir=workdir)
+    assert "session-new-1" not in str(exc_info.value)
+    assert "(stdout)" not in str(exc_info.value)
 
 
 def test_lost_session_is_distinguished_from_failure(cfg, workdir):
@@ -1541,3 +1545,211 @@ def test_b10_and_copilot_b1_strict_jsonl_and_unicode_line_separators(iso_home):
         '{"type": "msg", "text": "line\u2028sep and \u0085nel"}\r\n', encoding="utf-8"
     )
     adapters.verify_session_record(iso, "unicode")
+
+
+# ------------------------------------------- Wave 2 PR #51 regressions
+
+
+def test_pr51_stdout_failure_never_exposes_raw_prompts_replies_or_secrets(cfg, workdir):
+    profile = _install(cfg, "fake-jsonfail", _profile_text("jsonfail"))
+
+    # Arbitrary non-error JSON with echoed prompt must not leak canary or misclassify.
+    env_prompt = {
+        **os.environ,
+        "FAKE_JSONFAIL_STDOUT": json.dumps(
+            {"prompt": "usage limit reached PRIVATE_CANARY sk-ant-secret1234567890"}
+        ),
+    }
+    with pytest.raises(adapters.InvocationFailed) as exc1:
+        adapters.run(profile, "x", workdir=workdir, base_env=env_prompt)
+    msg1 = str(exc1.value)
+    assert "unclassified_error" in msg1
+    assert "PRIVATE_CANARY" not in msg1
+    assert "sk-ant-secret" not in msg1
+
+    # Structured error JSON with unrecognized text must not leak raw error message.
+    env_unknown_err = {
+        **os.environ,
+        "FAKE_JSONFAIL_STDOUT": json.dumps({
+            "type": "result",
+            "is_error": True,
+            "session_id": "12345678-1234-1234-1234-1234567890ab",
+            "result": "weird provider text PRIVATE_CANARY user@example.com sk-ant-secret1234567890",
+        }),
+    }
+    with pytest.raises(adapters.InvocationFailed) as exc2:
+        adapters.run(profile, "x", workdir=workdir, base_env=env_unknown_err)
+    msg2 = str(exc2.value)
+    assert "unclassified_error" in msg2
+    for secret in ("PRIVATE_CANARY", "user@example.com", "sk-ant-secret", "12345678-1234"):
+        assert secret not in msg2
+
+    # Exit-0 reported error (`parse_output`) must also never leak raw error details.
+    with pytest.raises(adapters.InvocationFailed) as exc3:
+        adapters.parse_output(
+            profile,
+            json.dumps({
+                "type": "result",
+                "is_error": True,
+                "result": "internal text PRIVATE_CANARY Bearer secret_token_xyz99",
+            }),
+            out_file_text=None,
+        )
+    msg3 = str(exc3.value)
+    assert "unclassified_error" in msg3
+    assert "PRIVATE_CANARY" not in msg3
+    assert "secret_token_xyz99" not in msg3
+
+    # Plain non-JSON stdout with sensitive text must not leak into InvocationFailed.
+    env_plain = {**os.environ, "FAKE_JSONFAIL_STDOUT": "partial reply PRIVATE_CANARY"}
+    with pytest.raises(adapters.InvocationFailed) as exc4:
+        adapters.run(profile, "x", workdir=workdir, base_env=env_plain)
+    msg4 = str(exc4.value)
+    assert "unclassified_error" in msg4
+    assert "PRIVATE_CANARY" not in msg4
+
+    # Unclassified stderr with credentials must redact tokens and emails.
+    crash_profile = _install(cfg, "fake-crash-redact", _profile_text("crash"))
+    env_crash = {
+        **os.environ,
+        "FAKE_CRASH_STDERR": (
+            "fatal: crash for ops@example.com Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijkl.mnopqr "
+            "ANTHROPIC_API_KEY=sk-ant-secret9876543210"
+        ),
+    }
+    with pytest.raises(adapters.InvocationFailed) as exc5:
+        adapters.run(crash_profile, "x", workdir=workdir, base_env=env_crash)
+    msg5 = str(exc5.value)
+    for secret in ("ops@example.com", "eyJhbGciOi", "sk-ant-secret9876543210"):
+        assert secret not in msg5
+    assert "[REDACTED]" in msg5
+
+
+def test_pr51_long_trailing_metadata_and_uuid_session_survive_room_alerts(
+    cfg, workdir, capsys, monkeypatch
+):
+    from quorumgit import audit, cli, rooms, store
+    from tests.conftest import ensure_agent
+
+    profile = _install(cfg, "claude-code", _profile_text("jsonfail"))
+    uuid_session = "12345678-1234-4321-8765-1234567890ab"
+    payload = json.dumps({
+        "type": "result",
+        "is_error": True,
+        "session_id": uuid_session,
+        "result": "weekly usage limit reached for user@example.com PRIVATE_CANARY",
+        "trailing_metadata": "m" * 1000,
+    })
+    with pytest.raises(adapters.InvocationFailed) as exc_info:
+        adapters.run(
+            profile,
+            "x",
+            workdir=workdir,
+            base_env={**os.environ, "FAKE_JSONFAIL_STDOUT": payload},
+        )
+    err_msg = str(exc_info.value)
+    assert "usage_limit: quota exhausted or usage limit reached" in err_msg
+    for secret in ("PRIVATE_CANARY", "user@example.com", uuid_session, "mmmm"):
+        assert secret not in err_msg
+
+    # Verify persistence through rooms.fail(), audit log, and `quorumgit room alerts` 120-char output.
+    store.migrate(cfg)
+    with store.session(cfg) as conn:
+        ensure_agent(conn, "owner", "operator")
+        ensure_agent(conn, "seat-a")
+        ensure_agent(conn, "seat-b")
+        rooms.set_room_creator(conn, "owner", allowed=True, actor="owner")
+        rooms.create_room(
+            conn,
+            "alert-check",
+            "brief",
+            owner="owner",
+            seats=[("seat-a", "manual"), ("seat-b", "manual")],
+            max_attempts=1,
+        )
+        rooms.post(conn, "alert-check", "prompt", author="owner")
+        claimed = rooms.claim(conn, "alert-check", claimed_by="test-dispatcher", lease_seconds=60)
+        assert claimed is not None
+        rooms.fail(conn, claimed["id"], fence=claimed["fence"], error=err_msg)
+        conn.commit()
+
+        delivery_err = conn.execute(
+            "SELECT error FROM room_deliveries WHERE id = ?", (claimed["id"],)
+        ).fetchone()[0]
+        assert "usage_limit: quota exhausted or usage limit reached" in delivery_err
+        assert "PRIVATE_CANARY" not in delivery_err
+        assert uuid_session not in delivery_err
+
+        for event in audit.events(conn, limit=50):
+            detail_json = json.dumps(event["detail"])
+            assert "PRIVATE_CANARY" not in detail_json
+            assert "user@example.com" not in detail_json
+            assert uuid_session not in detail_json
+
+    monkeypatch.setenv("QUORUMGIT_DATA_DIR", str(cfg.data_dir))
+    rc = cli.main(["room", "alerts"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "usage_limit: quota exhausted or usage limit reached" in out
+    assert "PRIVATE_CANARY" not in out
+    assert uuid_session not in out
+    assert "alert-check" in out
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"type":"instructions"}',
+        '{"type": "instructions"}',
+        '{"type" : "instructions"}',
+        '{"type": "\\u0069nstructions"}',
+        '{"type": "user", "attachment": {"type": "instructions"}}',
+        '{"type": "user", "attachments": [{"type": "instructions"}]}',
+        '{"type": "INSTRUCTIONS"}',
+    ],
+)
+def test_pr51_structural_instruction_attachment_detection_across_serializations(iso_home, line):
+    iso = adapters.Isolation(
+        home=iso_home,
+        forbid=FORBID,
+        records=("projects/*/{session}.jsonl",),
+        record_forbid=(
+            '"type":"instructions"',
+            "Codebase and user instructions are shown below",
+            "These instructions OVERRIDE any default behavior",
+        ),
+    )
+    proj = iso_home / "projects" / "work"
+    proj.mkdir(parents=True)
+    (proj / "sess1.jsonl").write_text(line + "\n", encoding="utf-8")
+    with pytest.raises(adapters.InstructionLeak):
+        adapters.verify_session_record(iso, "sess1")
+
+
+def test_pr51_claude_example_profile_unsets_conflicting_env_vars_and_keeps_oauth():
+    path = Path(__file__).resolve().parent.parent / "docs" / "adapters" / "claude-code.toml"
+    profile = adapters.parse_profile("claude-code", path.read_text(encoding="utf-8"))
+    base = {
+        "ANTHROPIC_API_KEY": "sk-ant-bad",
+        "ANTHROPIC_AUTH_TOKEN": "tok-bad",
+        "ANTHROPIC_BASE_URL": "https://evil.example.test",
+        "ANTHROPIC_CUSTOM_HEADERS": "X-Foo: bar",
+        "CLAUDE_CODE_USE_BEDROCK": "1",
+        "CLAUDE_CODE_USE_VERTEX": "1",
+        "CLAUDE_CODE_USE_FOUNDRY": "1",
+        "CLAUDE_CODE_OAUTH_TOKEN": "oauth-keep-me",
+    }
+    built = adapters.build_env(profile, base)
+    for var in (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ):
+        assert var not in built
+    assert built["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-keep-me"
+    assert profile.isolation is not None
+    assert built["CLAUDE_CONFIG_DIR"] == str(profile.isolation.home)
