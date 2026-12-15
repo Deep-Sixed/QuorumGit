@@ -15,6 +15,10 @@ Reads the prompt from stdin and answers according to MODE:
   hang        sleeps far beyond any test timeout
   spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
   env         replies with which FAKE_* environment variables are present
+
+With $FAKE_RECORD_DIR set, every mode first appends $FAKE_RECORD_TEXT (default
+"clean record") to $FAKE_RECORD_DIR/rollout-<session>.jsonl, the way a CLI
+records its session under its home directory.
   talk        a room participant: saves each prompt to $FAKE_PROMPT_DIR as
               <FAKE_NAME>-<n>.txt and answers its n-th call with the n-th entry
               of $FAKE_STATUSES (comma-separated, last entry repeats):
@@ -54,18 +58,49 @@ def main() -> int:
     args = parser.parse_args()
     prompt = sys.stdin.read()
     session = args.resume or "session-new-1"
+    reported_session: object = session
+    if os.environ.get("FAKE_NO_SESSION") == "1":
+        reported_session = None
+    elif "FAKE_REPORT_SESSION_JSON" in os.environ:
+        reported_session = json.loads(os.environ["FAKE_REPORT_SESSION_JSON"])
+    elif "FAKE_REPORT_SESSION" in os.environ:
+        reported_session = os.environ["FAKE_REPORT_SESSION"]
+
+    record_dir = os.environ.get("FAKE_RECORD_DIR")
+    if record_dir and os.environ.get("FAKE_SKIP_RECORD") != "1":
+        # Like a CLI writing its own session record under its home directory.
+        record_session = os.environ.get("FAKE_RECORD_SESSION", session)
+        os.makedirs(record_dir, exist_ok=True)
+        with open(os.path.join(record_dir, f"rollout-{record_session}.jsonl"), "a",
+                  encoding="utf-8") as fh:
+            default_rec = json.dumps({"type": "turn", "agents_md": {}})
+            fh.write(os.environ.get("FAKE_RECORD_TEXT", default_rec) + "\n")
 
     if args.mode == "json":
-        print(json.dumps({"type": "result", "result": reply_text(prompt, args),
-                          "session_id": session, "is_error": False}))
+        payload: dict[str, object] = {
+            "type": "result",
+            "result": reply_text(prompt, args),
+            "is_error": False,
+        }
+        if reported_session is not None or os.environ.get("FAKE_NULL_SESSION") == "1":
+            payload["session_id"] = reported_session
+        print(json.dumps(payload))
     elif args.mode == "jsonl":
-        print(json.dumps({"type": "thread.started", "thread_id": session}))
+        if reported_session is not None:
+            print(json.dumps({"type": "thread.started", "thread_id": reported_session}))
+        extra_sid = os.environ.get("FAKE_CONFLICT_SESSION")
+        if extra_sid:
+            print(json.dumps({"type": "thread.started", "thread_id": extra_sid}))
         print("a progress line that is not JSON")
         print(json.dumps({"type": "brand.new.event", "payload": {"x": 1}}))
         print(json.dumps({"type": "item.completed", "text": "draft that must be ignored"}))
         print(json.dumps({"type": "turn.completed", "text": reply_text(prompt, args)}))
     elif args.mode == "outfile":
-        print(json.dumps({"type": "thread.started", "thread_id": session}))
+        if reported_session is not None:
+            print(json.dumps({"type": "thread.started", "thread_id": reported_session}))
+        extra_sid = os.environ.get("FAKE_CONFLICT_SESSION")
+        if extra_sid:
+            print(json.dumps({"type": "thread.started", "thread_id": extra_sid}))
         assert args.out and os.path.isabs(args.out)
         with open(args.out, "w", encoding="utf-8") as fh:
             fh.write(reply_text(prompt, args))
