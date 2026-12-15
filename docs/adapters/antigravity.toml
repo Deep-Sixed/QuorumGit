@@ -23,7 +23,16 @@
 # credential in this file.
 #
 # This does not confine tools: the CLI still offers its tools to the model,
-# and --sandbox only restricts its terminal. Tool confinement is separate.
+# and --sandbox only restricts its terminal. Tool confinement is separate
+# (deferred to AC-M2).
+#
+# Profile isolation assumptions (qualified on Antigravity CLI 1.5.30):
+# - Setting HOME relocates ~/.gemini (config, rules, conversations) as long as
+#   override variables (ANTIGRAVITY_GEMINI_DIR, ANTIGRAVITY_APP_DATA_DIR,
+#   JETSKI_APP_DATA_DIR) are unset below.
+# - Each conversation is stored as <session>.db plus an optional <session>.db-wal
+#   sidecar. QuorumGit scans both files as bounded raw UTF-8 bytes; full SQLite
+#   semantic reconstruction is out of scope for M1-D (deferred to AC-M2).
 
 executable = "/home/USER/.quorumgit/adapters/antigravity-stdin.py"
 timeout_seconds = 600
@@ -39,8 +48,15 @@ resume_args = [
 ]
 
 [env]
-# Removed so the CLI's own login is used even if a key is in the environment.
-unset = ["GEMINI_API_KEY", "GOOGLE_API_KEY"]
+# Removed so the CLI's own login and isolated HOME are used even if keys or
+# directory overrides are present in the inherited environment.
+unset = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ANTIGRAVITY_GEMINI_DIR",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "JETSKI_APP_DATA_DIR",
+]
 set = { HOME = "/home/USER/.quorumgit/profiles/antigravity/home" }
 
 [result]
@@ -52,8 +68,9 @@ source = "stdout_json"
 path = "$.conversation_id"
 
 [session_lost]
-# The bridge passes the CLI's stderr through: error: conversation "<id>" not found
-stderr_contains = ['error: conversation "']
+# The bridge emits this sentinel ONLY when the CLI fails with a missing
+# conversation diagnostic (unrelated conversation errors do not reset sessions).
+stderr_contains = ["antigravity-bridge: session_lost:"]
 
 [isolation]
 home = "/home/USER/.quorumgit/profiles/antigravity/home"
@@ -63,4 +80,6 @@ records = [
     ".gemini/antigravity-cli/conversations/{session}.db",
     ".gemini/antigravity-cli/conversations/{session}.db-wal",
 ]
+# Matched as raw UTF-8 bytes against .db and optional associated .db-wal
+# (best-effort; see header note on SQLite limitations).
 record_forbid = ["user_global"]
