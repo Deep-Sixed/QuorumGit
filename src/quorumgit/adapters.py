@@ -965,7 +965,7 @@ def _parse_structural_kv_markers(markers: tuple[str, ...]) -> tuple[tuple[str, s
         if isinstance(obj, dict) and len(obj) == 1:
             ((k, v),) = obj.items()
             if isinstance(k, str) and isinstance(v, str):
-                parsed.append((k, v, marker))
+                parsed.append((k.casefold(), v.casefold(), marker))
     return tuple(parsed)
 
 
@@ -988,23 +988,26 @@ def _inspect_jsonl_record(
             node = stack.pop()
             if isinstance(node, dict):
                 for k, v in node.items():
+                    k_cf = k.casefold()
                     if k == "agents_md" and v not in ({}, None, "", []):
                         raise InstructionLeak(
                             f"isolation: session {session} loaded host instructions "
                             f"(non-empty agents_md in {path.name}:{line_no}); reply discarded"
                         )
-                    if k == "type" and isinstance(v, str) and v.casefold() == "instructions":
+                    if k_cf == "type" and isinstance(v, str) and v.casefold() == "instructions":
                         raise InstructionLeak(
                             f"isolation: session {session} loaded host instructions "
                             f"(instruction attachment in {path.name}:{line_no}); reply discarded"
                         )
-                    for mk, mv, raw_marker in structural_kv:
-                        if k == mk and isinstance(v, str) and v == mv:
-                            raise InstructionLeak(
-                                f"isolation: session {session} loaded host instructions "
-                                f"(structural marker {raw_marker!r} in {path.name}:{line_no}); "
-                                "reply discarded"
-                            )
+                    if isinstance(v, str):
+                        v_cf = v.casefold()
+                        for mk_cf, mv_cf, raw_marker in structural_kv:
+                            if k_cf == mk_cf and v_cf == mv_cf:
+                                raise InstructionLeak(
+                                    f"isolation: session {session} loaded host instructions "
+                                    f"(structural marker {raw_marker!r} in {path.name}:{line_no}); "
+                                    "reply discarded"
+                                )
                     key_hits = [m for m in markers if m in k]
                     if key_hits:
                         raise InstructionLeak(
@@ -1686,7 +1689,6 @@ def run(
 
 _MAX_ERROR_JSON_SCAN_CHARS = 1_048_576
 _MAX_ERROR_TEXT_SCAN_CHARS = 16_384
-_MAX_STDERR_SUMMARY_CHARS = 200
 
 _FAILURE_CLASSES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     (
@@ -1760,17 +1762,6 @@ _FAILURE_CLASSES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
 )
 
-_SECRET_REDACTIONS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"),
-    re.compile(r"\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)\s*[:=]\s*\S+"),
-    re.compile(r"(?i)\b(?:api[_-]?key|token|secret|password|authorization)\s*[:=]\s*\S+"),
-    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|AIza[0-9A-Za-z_-]{20,})\b"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}\b"),
-    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
-)
-_CONTROL_WS = re.compile(r"[\x00-\x1f\x7f]+")
-
-
 def _classify_error_text(text: str) -> str | None:
     """Map diagnostic text to a fixed, allowlisted classification summary.
 
@@ -1793,19 +1784,6 @@ def _classify_error_text(text: str) -> str | None:
     return None
 
 
-def _sanitize_stderr_fallback(stderr: str) -> str:
-    """Single-line, secret-redacted bounded summary for unclassified stderr."""
-    cleaned = stderr.strip()
-    for pat in _SECRET_REDACTIONS:
-        cleaned = pat.sub("[REDACTED]", cleaned)
-    cleaned = _CONTROL_WS.sub(" ", cleaned).strip()
-    if not cleaned:
-        return "unclassified_error: CLI exited with error (stderr omitted)"
-    if len(cleaned) > _MAX_STDERR_SUMMARY_CHARS:
-        return cleaned[: _MAX_STDERR_SUMMARY_CHARS - 3].rstrip() + "..."
-    return cleaned
-
-
 def _extract_structured_error_texts(
     stdout: str, profile: Profile | None = None
 ) -> tuple[bool, list[str]]:
@@ -1815,14 +1793,14 @@ def _extract_structured_error_texts(
         return False, []
     if len(trimmed) > _MAX_ERROR_JSON_SCAN_CHARS:
         return trimmed.startswith("{"), []
-    docs: list[dict[str, Any]] = []
-    single = _json_document(trimmed)
-    if isinstance(single, dict):
-        docs.append(single)
-    if not docs or (profile is not None and profile.result.source == "stdout_jsonl"):
-        for ev in _jsonl_events(trimmed):
-            if ev not in docs:
-                docs.append(ev)
+    if profile is not None and profile.result.source == "stdout_jsonl":
+        docs = _jsonl_events(trimmed)
+    else:
+        single = _json_document(trimmed)
+        if isinstance(single, dict):
+            docs = [single]
+        else:
+            docs = _jsonl_events(trimmed)
     if not docs:
         return False, []
 
@@ -1860,19 +1838,19 @@ def _extract_structured_error_texts(
 
 
 def _failure_detail(stderr: str, stdout: str, *, profile: Profile | None = None) -> str:
-    """Sanitized failure summary for a non-zero exit: stderr first, else allowlisted stdout.
+    """Sanitized failure summary for a non-zero exit using allowlisted classifications only.
 
     Some CLIs in JSON output mode report errors (such as an exhausted usage
-    limit or refused login) on stdout with an empty stderr. Raw stdout is never
-    copied into the exception: only allowlisted classifications with fixed
-    summaries are returned so prompts, replies, session IDs, and credentials
-    cannot leak into delivery rows, audit records, alerts, or logs.
+    limit or refused login) on stdout with an empty stderr. Raw stderr and raw
+    stdout are never copied into the exception: only allowlisted classifications
+    with fixed summaries are returned so prompts, replies, session IDs, and
+    credentials cannot leak into delivery rows, audit records, alerts, or logs.
     """
     if stderr.strip():
         classified = _classify_error_text(stderr)
         if classified is not None:
             return classified
-        return _sanitize_stderr_fallback(stderr)
+        return "unclassified_error: CLI exited with error (stderr omitted)"
     if stdout.strip():
         is_json, candidates = _extract_structured_error_texts(stdout, profile)
         if is_json:

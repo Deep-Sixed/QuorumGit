@@ -140,8 +140,12 @@ def test_missing_reply_is_a_failure(cfg, workdir):
 
 def test_nonzero_exit_is_a_failure_with_stderr(cfg, workdir):
     profile = _install(cfg, "fake-crash", _profile_text("crash"))
-    with pytest.raises(adapters.InvocationFailed, match="exited 3.*simulated crash"):
+    with pytest.raises(
+        adapters.InvocationFailed,
+        match=r"exited 3: unclassified_error: CLI exited with error \(stderr omitted\)",
+    ) as exc_info:
         adapters.run(profile, "x", workdir=workdir)
+    assert "simulated crash" not in str(exc_info.value)
 
 
 def test_nonzero_exit_with_empty_stderr_reports_sanitized_classification(cfg, workdir):
@@ -1608,21 +1612,120 @@ def test_pr51_stdout_failure_never_exposes_raw_prompts_replies_or_secrets(cfg, w
     assert "unclassified_error" in msg4
     assert "PRIVATE_CANARY" not in msg4
 
-    # Unclassified stderr with credentials must redact tokens and emails.
+    # Unclassified stderr with credentials (Basic auth, quoted JSON tokens, Bearer,
+    # env vars, emails) must never expose raw stderr anywhere in failure reporting.
     crash_profile = _install(cfg, "fake-crash-redact", _profile_text("crash"))
     env_crash = {
         **os.environ,
         "FAKE_CRASH_STDERR": (
-            "fatal: crash for ops@example.com Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijkl.mnopqr "
+            'Authorization: Basic YWxpY2U6c2VjcmV0 {"token":"PRIVATE_CANARY"} '
+            "ops@example.com Bearer eyJhbGciOiJIUzI1NiJ9.abcdefghijkl.mnopqr "
             "ANTHROPIC_API_KEY=sk-ant-secret9876543210"
         ),
     }
     with pytest.raises(adapters.InvocationFailed) as exc5:
         adapters.run(crash_profile, "x", workdir=workdir, base_env=env_crash)
     msg5 = str(exc5.value)
-    for secret in ("ops@example.com", "eyJhbGciOi", "sk-ant-secret9876543210"):
+    assert "unclassified_error: CLI exited with error (stderr omitted)" in msg5
+    for secret in (
+        "YWxpY2U6c2VjcmV0",
+        "PRIVATE_CANARY",
+        "ops@example.com",
+        "eyJhbGciOi",
+        "sk-ant-secret9876543210",
+        "Authorization",
+    ):
         assert secret not in msg5
-    assert "[REDACTED]" in msg5
+
+
+def test_pr51_unclassified_stderr_credentials_never_reach_db_audit_logs_or_alerts(
+    cfg, capsys, monkeypatch
+):
+    from quorumgit import audit, cli, dispatcher, rooms, store
+    from tests.conftest import ensure_agent
+
+    _install(cfg, "claude-code", _profile_text("crash"))
+    store.migrate(cfg)
+    with store.session(cfg) as conn:
+        ensure_agent(conn, "owner", "operator")
+        ensure_agent(conn, "seat-a")
+        ensure_agent(conn, "seat-b")
+        rooms.set_room_creator(conn, "owner", allowed=True, actor="owner")
+        rooms.create_room(
+            conn,
+            "stderr-leak-check",
+            "brief",
+            owner="owner",
+            seats=[("seat-a", "claude-code"), ("seat-b", "manual")],
+            max_attempts=1,
+        )
+        rooms.post(conn, "stderr-leak-check", "prompt", author="owner")
+        conn.commit()
+
+    monkeypatch.setenv(
+        "FAKE_CRASH_STDERR",
+        'Authorization: Basic YWxpY2U6c2VjcmV0 {"token":"PRIVATE_CANARY"}',
+    )
+    logs: list[str] = []
+    disp = dispatcher.Dispatcher(cfg, holder="test-holder", log=logs.append)
+    try:
+        disp.acquire()
+        turn = disp.step("stderr-leak-check")
+        assert turn is not None
+        assert turn.outcome == "failed"
+        assert "unclassified_error: CLI exited with error (stderr omitted)" in turn.detail
+        for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
+            assert secret not in turn.detail
+    finally:
+        disp.release()
+        disp.close()
+
+    with store.session(cfg) as conn:
+        delivery_err = conn.execute(
+            "SELECT error FROM room_deliveries ORDER BY id DESC LIMIT 1"
+        ).fetchone()[0]
+        assert "unclassified_error: CLI exited with error (stderr omitted)" in delivery_err
+        for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
+            assert secret not in delivery_err
+
+        for event in audit.events(conn, limit=50):
+            detail_json = json.dumps(event["detail"])
+            for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
+                assert secret not in detail_json
+
+    log_text = "\n".join(logs)
+    assert "unclassified_error: CLI exited with error (stderr omitted)" in log_text
+    for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
+        assert secret not in log_text
+
+    monkeypatch.setenv("QUORUMGIT_DATA_DIR", str(cfg.data_dir))
+    rc = cli.main(["room", "alerts"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "unclassified_error: CLI exited with error (stderr omitted)" in out
+    for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
+        assert secret not in out
+
+
+def test_pr51_jsonl_failure_classification_is_linear_time():
+    profile = adapters.parse_profile(
+        "jsonl-perf",
+        (
+            f"executable = '{sys.executable}'\n"
+            f"new_session_args = {_toml_list([FAKE, '--mode', 'jsonl'])}\n"
+            "timeout_seconds = 5\n"
+            "[result]\nsource = 'stdout_jsonl'\npath = '$.text'\n"
+            "[session]\nsource = 'none'\n"
+        ),
+    )
+    lines = [json.dumps({"type": "progress", "seq": i}) for i in range(4000)]
+    lines.append(json.dumps({"type": "error", "error": "weekly usage limit reached"}))
+    stdout = "\n".join(lines)
+    started = time.monotonic()
+    detail = adapters._failure_detail("", stdout, profile=profile)
+    elapsed = time.monotonic() - started
+    assert detail == "usage_limit: quota exhausted or usage limit reached"
+    assert elapsed < 1.0, f"JSONL failure classification too slow: {elapsed:.3f}s"
 
 
 def test_pr51_long_trailing_metadata_and_uuid_session_survive_room_alerts(
@@ -1702,10 +1805,17 @@ def test_pr51_long_trailing_metadata_and_uuid_session_survive_room_alerts(
         '{"type":"instructions"}',
         '{"type": "instructions"}',
         '{"type" : "instructions"}',
+        '{"Type": "instructions"}',
+        '{"TYPE": "INSTRUCTIONS"}',
         '{"type": "\\u0069nstructions"}',
+        '{"a":[{"t\\u0079pe" : "\\u0069NsTructions"}]}',
         '{"type": "user", "attachment": {"type": "instructions"}}',
-        '{"type": "user", "attachments": [{"type": "instructions"}]}',
+        '{"type": "user", "attachments": [{"Type": "instructions"}]}',
         '{"type": "INSTRUCTIONS"}',
+        '{"k": "v"}',
+        '{"k": "V"}',
+        '{"K": "v"}',
+        '{"a": [{"K": "\\u0056"}]}',
     ],
 )
 def test_pr51_structural_instruction_attachment_detection_across_serializations(iso_home, line):
@@ -1715,6 +1825,7 @@ def test_pr51_structural_instruction_attachment_detection_across_serializations(
         records=("projects/*/{session}.jsonl",),
         record_forbid=(
             '"type":"instructions"',
+            '"k":"v"',
             "Codebase and user instructions are shown below",
             "These instructions OVERRIDE any default behavior",
         ),
