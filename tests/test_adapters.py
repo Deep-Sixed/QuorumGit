@@ -1752,4 +1752,4 @@ def test_pr51_claude_example_profile_unsets_conflicting_env_vars_and_keeps_oauth
         assert var not in built
     assert built["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-keep-me"
     assert profile.isolation is not None
-    assert built["CLAUDE_CONFIG_DIR"] == str(profile.isolation.home)
+    assert Path(built["CLAUDE_CONFIG_DIR"]) == profile.isolation.home
