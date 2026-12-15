@@ -20,10 +20,74 @@ import json
 import re
 import subprocess
 import sys
+from typing import Any
 
 _SESSION_ID = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,127}$")
-_CONVERSATION_NOT_FOUND = re.compile(r'error:\s+conversation\s+"[^"]+"\s+not\s+found')
-_SESSION_LOST_SENTINEL = "antigravity-bridge: session_lost: conversation not found"
+_SENTINEL_PREFIX = "antigravity-bridge: session_lost:"
+_SESSION_LOST_SENTINEL = f"{_SENTINEL_PREFIX} conversation not found"
+_MAX_JSON_DEPTH = 128
+
+
+def _split_lines(text: str) -> list[str]:
+    """Split strictly on LF/CRLF protocol boundaries (never U+2028/U+2029/U+0085)."""
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"nonstandard JSON constant: {token}")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_strict(text: str) -> Any:
+    """Parse strict RFC 8259 JSON: reject duplicate keys, NaN/Infinity, and excessive depth."""
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_constant,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting depth exceeded") from exc
+    stack: list[tuple[Any, int]] = [(parsed, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise ValueError(f"JSON nesting depth exceeds {_MAX_JSON_DEPTH}")
+        if isinstance(node, dict):
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return parsed
+
+
+def _is_requested_conversation_not_found(stderr: str, requested_id: str) -> bool:
+    """Match a complete missing-conversation diagnostic for the exact requested ID."""
+    pattern = re.compile(
+        rf'(?m)^\s*(?:[A-Za-z0-9_.-]+:\s+)?error:\s+conversation\s+"{re.escape(requested_id)}"\s+not\s+found\s*\.?\s*$'
+    )
+    return pattern.search(stderr) is not None
+
+
+def _sanitize_forwarded_stderr(text: str) -> str:
+    """Prevent child stderr from impersonating the bridge's reserved session_lost sentinel."""
+    return re.sub(
+        re.escape(_SENTINEL_PREFIX),
+        "antigravity-cli-stderr: session_lost_redacted:",
+        text,
+        flags=re.IGNORECASE,
+    )
 
 
 def _requested_conversation(argv: list[str]) -> tuple[str | None, str | None]:
@@ -66,10 +130,17 @@ def main() -> int:
         return 2
     message = json.dumps({"event": "user", "message": {"content": prompt}}) + "\n"
     cmd = [*cli_args, "--input-format", "stream-json", "--output-format", "stream-json"]
-    proc = subprocess.run(cmd, input=message, text=True, capture_output=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        input=message,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+    )
     if proc.returncode:
-        stderr_tail = proc.stderr[-2000:]
-        if requested_id is not None and _CONVERSATION_NOT_FOUND.search(proc.stderr):
+        stderr_tail = _sanitize_forwarded_stderr(proc.stderr[-2000:])
+        if requested_id is not None and _is_requested_conversation_not_found(proc.stderr, requested_id):
             print(_SESSION_LOST_SENTINEL, file=sys.stderr)
             if stderr_tail:
                 sys.stderr.write(stderr_tail)
@@ -79,14 +150,17 @@ def main() -> int:
         return proc.returncode
 
     results: list[dict] = []
-    for line_no, raw_line in enumerate(proc.stdout.splitlines(), 1):
-        stripped = raw_line.strip()
+    for line_no, raw_line in enumerate(_split_lines(proc.stdout), 1):
+        stripped = raw_line.strip(" \t\r")
         if not stripped:
             continue
         try:
-            event = json.loads(stripped)
-        except ValueError:
-            print(f"antigravity-bridge: malformed JSON on stream line {line_no}", file=sys.stderr)
+            event = _loads_strict(stripped)
+        except ValueError as exc:
+            print(
+                f"antigravity-bridge: malformed JSON on stream line {line_no}: {exc}",
+                file=sys.stderr,
+            )
             return 1
         if not isinstance(event, dict):
             print(f"antigravity-bridge: non-object stream event on line {line_no}", file=sys.stderr)

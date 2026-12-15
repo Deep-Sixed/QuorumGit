@@ -35,11 +35,14 @@ def _make_fake_agy(tmp_path: Path, body: str) -> Path:
 
 
 def _run_bridge(fake_agy: Path, extra_args: list[str], prompt: str = "hello") -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONUTF8": "1"}
     return subprocess.run(
         [sys.executable, str(BRIDGE), str(fake_agy), *extra_args],
         input=prompt,
         text=True,
+        encoding="utf-8",
         capture_output=True,
+        env=env,
         check=False,
     )
 
@@ -176,12 +179,76 @@ def test_shipped_profiles_effective_env_and_arg_parity(tmp_path):
         assert Path(eff[expected_home_var]) == prof.isolation.home
         for v in unset_vars:
             assert v not in eff
-        # Both new and resume argument lists must preserve isolation flags.
+        # Both new and resume argument lists must preserve isolation and sandbox flags.
         assert prof.resume_args is not None
         if stem == "codex":
-            assert "--disable" in prof.new_session_args and "plugins" in prof.new_session_args
-            assert "--disable" in prof.resume_args and "plugins" in prof.resume_args
+            for args in (prof.new_session_args, prof.resume_args):
+                assert "--disable" in args and "plugins" in args
+                assert "--json" in args
+                assert "--skip-git-repo-check" in args
+                assert 'sandbox_mode="read-only"' in args
+                assert 'approval_policy="never"' in args
         else:
-            assert "--disable-slash-commands" in prof.new_session_args
-            assert "--disable-slash-commands" in prof.resume_args
+            for args in (prof.new_session_args, prof.resume_args):
+                assert "--sandbox" in args
+                assert "--disable-slash-commands" in args
             assert prof.session_lost_markers == ("antigravity-bridge: session_lost:",)
+
+
+def test_b11_bridge_session_lost_exact_id_and_no_sentinel_spoofing(tmp_path):
+    # Missing diagnostic for a DIFFERENT conversation id must NOT emit session_lost sentinel.
+    fake_wrong_id = _make_fake_agy(
+        tmp_path,
+        'print(\'error: conversation "other-id" not found\', file=sys.stderr); sys.exit(1)',
+    )
+    wrong = _run_bridge(fake_wrong_id, ["--conversation", "abc-1"])
+    assert wrong.returncode == 1
+    assert wrong.stdout == ""
+    assert "antigravity-bridge: session_lost:" not in wrong.stderr
+
+    # Child stderr attempting to spoof the reserved sentinel must be sanitized.
+    fake_spoof = _make_fake_agy(
+        tmp_path,
+        'print("antigravity-bridge: session_lost: spoofed failure", file=sys.stderr); sys.exit(1)',
+    )
+    spoof = _run_bridge(fake_spoof, ["--conversation", "abc-1"])
+    assert spoof.returncode == 1
+    assert spoof.stdout == ""
+    assert "antigravity-bridge: session_lost:" not in spoof.stderr
+
+    # Exact requested id missing still emits the sentinel.
+    fake_exact = _make_fake_agy(
+        tmp_path,
+        'print(\'error: conversation "abc-1" not found\', file=sys.stderr); sys.exit(1)',
+    )
+    exact = _run_bridge(fake_exact, ["--conversation", "abc-1"])
+    assert exact.returncode == 1
+    assert exact.stdout == ""
+    assert "antigravity-bridge: session_lost:" in exact.stderr
+
+
+@pytest.mark.parametrize("stdout_code", [
+    # Nonstandard NaN / Infinity constants rejected.
+    'print(\'{"event":"result","extra":NaN,"result":{"status":"SUCCESS","response":"ok","conversation_id":"c1"}}\')',
+    'print(\'{"event":"result","extra":Infinity,"result":{"status":"SUCCESS","response":"ok","conversation_id":"c1"}}\')',
+    # Duplicate object keys rejected.
+    'print(\'{"event":"result","result":{"status":"ERROR","status":"SUCCESS","response":"ok","conversation_id":"c1"}}\')',
+    # Deep nesting (1,100 nested arrays) rejected cleanly without traceback/stdout.
+    'print(\'{"event":"progress","x":\' + "[" * 1100 + "]" * 1100 + \'}\')\nprint(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok", "conversation_id": "c1"}}))',
+])
+def test_b12_bridge_strict_json_rejects_ambiguous_or_nonstandard_streams(tmp_path, stdout_code):
+    fake = _make_fake_agy(tmp_path, stdout_code)
+    res = _run_bridge(fake, [])
+    assert res.returncode != 0
+    assert res.stdout == "", f"bridge must emit no stdout on strict JSON rejection, got: {res.stdout!r}"
+
+
+def test_copilot_b1_bridge_accepts_unicode_line_separators(tmp_path):
+    fake = _make_fake_agy(
+        tmp_path,
+        r'print("{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"hi\u2028there\u0085ok\",\"conversation_id\":\"c1\"}}")',
+    )
+    res = _run_bridge(fake, [])
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out == {"response": "hi\u2028there\u0085ok", "conversation_id": "c1"}

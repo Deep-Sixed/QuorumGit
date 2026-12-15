@@ -948,7 +948,9 @@ def test_qg06_non_regular_records_and_bounded_reads(tmp_path, iso_home):
 
     # FIFO rejected promptly without hanging.
     fifo = iso_home / "rec-fifo.dat"
-    os.mkfifo(fifo)
+    mkfifo = getattr(os, "mkfifo", None)
+    assert mkfifo is not None
+    mkfifo(fifo)
     t0 = time.monotonic()
     with pytest.raises(adapters.InstructionLeak, match="not a regular file"):
         adapters.verify_session_record(iso, "fifo")
@@ -1081,3 +1083,402 @@ def test_qg01_dispatcher_preserves_session_on_identity_mismatch(tmp_path, iso_ho
     finally:
         conn.close()
         store.destroy(cfg)
+
+
+# --- Adjudicated re-review regression tests (B-01..B-10, Copilot B-1) ---
+
+
+def test_b01_mixed_null_missing_and_duplicate_key_session_ids_rejected(cfg, iso_home):
+    p_jsonl = _iso_profile_with_env(cfg, "b01-jsonl", iso_home, {}, mode="jsonl")
+    p_json = _iso_profile_with_env(cfg, "b01-json", iso_home, {}, mode="json")
+    done_line = json.dumps({"type": "turn.completed", "text": "ok\nSTATUS: CONTINUE"})
+
+    # Null session id followed by valid id in matching JSONL events must fail closed.
+    null_then_valid = (
+        '{"type": "thread.started", "thread_id": null}\n'
+        '{"type": "thread.started", "thread_id": "s1"}\n'
+        f"{done_line}"
+    )
+    with pytest.raises(adapters.InstructionLeak, match="missing"):
+        adapters.parse_output(p_jsonl, null_then_valid, out_file_text=None)
+
+    # Missing session id followed by valid id must fail closed.
+    missing_then_valid = (
+        '{"type": "thread.started"}\n'
+        '{"type": "thread.started", "thread_id": "s1"}\n'
+        f"{done_line}"
+    )
+    with pytest.raises(adapters.InstructionLeak, match="missing"):
+        adapters.parse_output(p_jsonl, missing_then_valid, out_file_text=None)
+
+    # Duplicate JSON keys in JSONL session event must fail closed.
+    dup_jsonl = (
+        '{"type": "thread.started", "thread_id": "other", "thread_id": "s1"}\n'
+        f"{done_line}"
+    )
+    with pytest.raises(adapters.InstructionLeak, match="duplicate JSON key"):
+        adapters.parse_output(p_jsonl, dup_jsonl, out_file_text=None)
+
+    # Duplicate JSON keys in stdout_json session output must fail closed.
+    dup_json = '{"result": "ok\\nSTATUS: CONTINUE", "is_error": false, "session_id": "other", "session_id": "s1"}'
+    with pytest.raises(adapters.InstructionLeak, match="duplicate JSON key"):
+        adapters.parse_output(p_json, dup_json, out_file_text=None)
+
+
+def test_b02_snapshot_failure_metadata_only_zero_wal_and_rename_rejected(iso_home, monkeypatch):
+    conv = iso_home / "conv"
+    conv.mkdir()
+    db = conv / "s1.db"
+    wal = conv / "s1.db-wal"
+    db.write_bytes(b"SQLite format 3\x00initial")
+    iso = adapters.Isolation(
+        home=iso_home,
+        forbid=FORBID,
+        records=("conv/{session}.db", "conv/{session}.db-wal"),
+        record_forbid=("user_global",),
+    )
+
+    # 1. Snapshot open error must fail closed (never produce digest=None).
+    real_open = os.open
+
+    def deny_open(path, flags, *args, **kwargs):
+        if Path(path) == db:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_open)
+    with pytest.raises(adapters.InstructionLeak, match="cannot open"):
+        adapters._snapshot_records(iso, "s1")
+    monkeypatch.setattr(os, "open", real_open)
+
+    before = adapters._snapshot_records(iso, "s1")
+
+    # 2. Metadata/timestamp-only change does not establish resumed freshness.
+    st = db.stat()
+    os.utime(db, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    with pytest.raises(adapters.InstructionLeak, match="not updated during resumed turn"):
+        adapters._verify_turn_record(iso, "s1", before_snapshot=before, is_resume=True)
+
+    # 3. Creating a zero-byte WAL alongside an unchanged primary does not establish freshness.
+    wal.write_bytes(b"")
+    with pytest.raises(adapters.InstructionLeak, match="not updated during resumed turn"):
+        adapters._verify_turn_record(iso, "s1", before_snapshot=before, is_resume=True)
+    wal.unlink()
+
+    # 4. Renaming a pre-existing snapshotted primary to a new session name fails fresh verification.
+    before_fresh = adapters._snapshot_records(iso, None)
+    renamed = conv / "s-renamed.db"
+    os.replace(db, renamed)
+    with pytest.raises(adapters.InstructionLeak, match="reused pre-existing record inode"):
+        adapters._verify_turn_record(iso, "s-renamed", before_snapshot=before_fresh, is_resume=False)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+def test_b03_other_traversable_home_rejects_group_writable_record(iso_home):
+    rec = iso_home / "rollout-s1.jsonl"
+    rec.write_text('{"type":"turn"}\n', encoding="utf-8")
+    iso = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("rollout-{session}.jsonl",), record_forbid=("x",),
+    )
+    # 0700 home permits 0660 UPG-umask child.
+    os.chmod(iso_home, 0o700)
+    os.chmod(rec, 0o660)
+    adapters.verify_session_record(iso, "s1")
+
+    # 0701 home (S_IXOTH traversable) MUST reject 0660 child.
+    os.chmod(iso_home, 0o701)
+    with pytest.raises(adapters.InstructionLeak, match="writable by other users"):
+        adapters.verify_session_record(iso, "s1")
+
+
+def test_b04_wal_and_directory_inspection_errors_fail_closed(iso_home, monkeypatch):
+    conv = iso_home / "conv"
+    conv.mkdir()
+    db = conv / "s1.db"
+    wal = conv / "s1.db-wal"
+    db.write_bytes(b"clean db")
+    wal.write_bytes(b"contains user_global")
+    iso = adapters.Isolation(
+        home=iso_home,
+        forbid=FORBID,
+        records=("conv/{session}.db", "conv/{session}.db-wal"),
+        record_forbid=("user_global",),
+    )
+
+    real_lstat = os.lstat
+
+    def deny_wal_lstat(path, *args, **kwargs):
+        if Path(path) == wal:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", deny_wal_lstat)
+    with pytest.raises(adapters.InstructionLeak, match="cannot inspect record path"):
+        adapters.verify_session_record(iso, "s1")
+    with pytest.raises(adapters.InstructionLeak, match="cannot inspect record path"):
+        adapters._snapshot_records(iso, "s1")
+    monkeypatch.setattr(os, "lstat", real_lstat)
+
+    # Wildcard pattern over unreadable directory also fails closed.
+    iso_wild = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("conv/*-{session}.jsonl",), record_forbid=("x",),
+    )
+    real_scandir = os.scandir
+
+    def deny_scandir(path, *args, **kwargs):
+        if Path(path) == conv:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "scandir", deny_scandir)
+    with pytest.raises(adapters.InstructionLeak, match="cannot scan record directory"):
+        adapters.verify_session_record(iso_wild, "s1")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlinks and permissions")
+def test_b05_inaccessible_and_dangling_symlinks_fail_closed(tmp_path, iso_home):
+    iso = adapters.Isolation(home=iso_home, forbid=FORBID)
+
+    # Inaccessible directory behind a 0000 parent must fail preflight.
+    private = tmp_path / "outside" / "private"
+    secret_dir = private / "directory"
+    secret_dir.mkdir(parents=True)
+    link = iso_home / "redirect"
+    link.symlink_to(secret_dir)
+    os.chmod(private, 0o000)
+    try:
+        probs = adapters.isolation_problems(iso)
+        assert any("unverifiable symlink" in p for p in probs), probs
+    finally:
+        os.chmod(private, 0o700)
+        link.unlink()
+
+    # Dangling non-forbidden symlink also fails closed.
+    dangling = iso_home / "dangling-link"
+    dangling.symlink_to(tmp_path / "never-existed")
+    probs = adapters.isolation_problems(iso)
+    assert any("unverifiable symlink" in p for p in probs), probs
+
+
+def test_b06_case_insensitive_forbidden_and_reparse_points(tmp_path, iso_home, monkeypatch):
+    iso = adapters.Isolation(home=iso_home, forbid=FORBID)
+
+    # Lowercase variant of AGENTS.md caught in home, workdir, and ancestor.
+    (iso_home / "agents.md").write_text("sneaky", encoding="utf-8")
+    assert any("instruction file" in p for p in adapters.isolation_problems(iso))
+    (iso_home / "agents.md").unlink()
+
+    parent = tmp_path / "case-parent"
+    wd = parent / "room"
+    wd.mkdir(parents=True)
+    (wd / "agents.md").write_text("sneaky", encoding="utf-8")
+    assert any("instruction file in working directory" in p for p in adapters.isolation_problems(iso, wd))
+    (wd / "agents.md").unlink()
+
+    (parent / "agents.md").write_text("sneaky ancestor", encoding="utf-8")
+    assert any("inherited instruction file" in p for p in adapters.isolation_problems(iso, wd))
+    (parent / "agents.md").unlink()
+
+    # Simulated Windows reparse point (junction) on subdir and record parent rejected cross-platform.
+    sub = iso_home / "sessions"
+    sub.mkdir()
+    rec = sub / "rollout-s1.jsonl"
+    rec.write_text('{"ok":1}\n', encoding="utf-8")
+    iso_rec = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("sessions/rollout-{session}.jsonl",), record_forbid=("x",),
+    )
+
+    real_lstat = os.lstat
+
+    class _FakeReparseStat:
+        def __init__(self, inner: os.stat_result) -> None:
+            self._inner = inner
+            self.st_file_attributes = 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+            self.st_reparse_tag = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    def fake_lstat(path, *args, **kwargs):
+        st = real_lstat(path, *args, **kwargs)
+        if Path(path) == sub:
+            return _FakeReparseStat(st)
+        return st
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    assert any("directory symlink" in p for p in adapters.isolation_problems(iso_rec))
+    with pytest.raises(adapters.InstructionLeak, match="symlinked directory"):
+        adapters.verify_session_record(iso_rec, "s1")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Native Windows NTFS directory junction")
+def test_b06_windows_native_directory_junction_rejected(tmp_path, iso_home):
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    (outside / "rollout-s1.jsonl").write_text('{"ok":1}\n', encoding="utf-8")
+    junction = iso_home / "sessions"
+    res = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), str(outside)],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    iso = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("sessions/rollout-{session}.jsonl",), record_forbid=("x",),
+    )
+    assert any("directory symlink" in p for p in adapters.isolation_problems(iso))
+    with pytest.raises(adapters.InstructionLeak, match="symlinked directory"):
+        adapters.verify_session_record(iso, "s1")
+
+
+def test_b07_env_set_parent_traversal_rejected_before_normpath(tmp_path):
+    home = tmp_path / "home"
+    traversed = f"{tmp_path}/link/../home"
+    text = _profile_text(
+        "json",
+        extra=(
+            f"[env]\nset = {{ H = '{traversed}' }}\n"
+            f"[isolation]\nhome = '{home}'\nforbid = ['A.md']\n"
+        ),
+    )
+    with pytest.raises(adapters.ProfileError, match="value in env.set"):
+        adapters.parse_profile("p", text)
+
+
+def test_b08_mid_read_in_place_and_replacement_modification_rejected(iso_home, monkeypatch):
+    iso = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("rec-{session}.dat",), record_forbid=("BAD",),
+    )
+    rec = iso_home / "rec-inplace.dat"
+    rec.write_bytes(b"ok!")
+
+    real_read = os.read
+    rewritten = False
+
+    def mutate_in_place(fd: int, n: int) -> bytes:
+        nonlocal rewritten
+        chunk = real_read(fd, n)
+        if chunk and not rewritten:
+            rewritten = True
+            before_st = rec.stat()
+            with open(rec, "r+b") as fh:
+                fh.seek(0)
+                fh.write(b"BAD")
+            # Ensure mtime advances even on filesystems with coarse timestamp resolution.
+            after_st = rec.stat()
+            if after_st.st_mtime_ns == before_st.st_mtime_ns:
+                os.utime(rec, ns=(after_st.st_atime_ns, before_st.st_mtime_ns + 1_000_000_000))
+        return chunk
+
+    monkeypatch.setattr(os, "read", mutate_in_place)
+    with pytest.raises(adapters.InstructionLeak, match="changed during verification"):
+        adapters.verify_session_record(iso, "inplace")
+    monkeypatch.setattr(os, "read", real_read)
+
+    # Atomic path replacement during read is also rejected.
+    rec2 = iso_home / "rec-replace.dat"
+    rec2.write_bytes(b"ok!")
+    replaced = False
+
+    def replace_mid_read(fd: int, n: int) -> bytes:
+        nonlocal replaced
+        chunk = real_read(fd, n)
+        if chunk and not replaced:
+            replaced = True
+            alt = iso_home / "rec-alt.tmp"
+            alt.write_bytes(b"BAD")
+            os.replace(alt, rec2)
+        return chunk
+
+    monkeypatch.setattr(os, "read", replace_mid_read)
+    with pytest.raises(adapters.InstructionLeak, match="changed during verification"):
+        adapters.verify_session_record(iso, "replace")
+
+
+def test_b09_filesystem_errors_wrapped_as_instruction_leak(iso_home, monkeypatch):
+    iso = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("rec-{session}.dat",), record_forbid=("BAD",),
+    )
+    rec = iso_home / "rec-s1.dat"
+    rec.write_bytes(b"clean")
+
+    # os.fstat failure becomes InstructionLeak with OSError cause (and close error does not mask it).
+    real_fstat = os.fstat
+    real_close = os.close
+
+    def fail_fstat(fd: int):
+        raise OSError(5, "simulated fstat I/O error")
+
+    def fail_close(fd: int):
+        real_close(fd)
+        raise OSError(5, "simulated close error")
+
+    monkeypatch.setattr(os, "fstat", fail_fstat)
+    monkeypatch.setattr(os, "close", fail_close)
+    with pytest.raises(adapters.InstructionLeak, match="cannot stat open session record") as exc_info:
+        adapters.verify_session_record(iso, "s1")
+    assert isinstance(exc_info.value.__cause__, OSError)
+
+    # Close failure alone (when body succeeds) also becomes InstructionLeak.
+    monkeypatch.setattr(os, "fstat", real_fstat)
+    with pytest.raises(adapters.InstructionLeak, match="error closing session record") as exc_info2:
+        adapters.verify_session_record(iso, "s1")
+    assert isinstance(exc_info2.value.__cause__, OSError)
+    monkeypatch.setattr(os, "close", real_close)
+
+    # Home lstat failure inside _verify_turn_record becomes InstructionLeak.
+    real_lstat = os.lstat
+
+    def fail_home_lstat(path, *args, **kwargs):
+        if Path(path) == iso_home:
+            raise OSError(13, "simulated home lstat error")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", fail_home_lstat)
+    with pytest.raises(adapters.InstructionLeak, match="cannot inspect home") as exc_info3:
+        adapters.verify_session_record(iso, "s1")
+    assert isinstance(exc_info3.value.__cause__, OSError)
+
+
+def test_b10_and_copilot_b1_strict_jsonl_and_unicode_line_separators(iso_home):
+    iso = adapters.Isolation(
+        home=iso_home, forbid=FORBID,
+        records=("rollout-{session}.jsonl",),
+        record_forbid=("<user_instructions>",),
+    )
+
+    # Duplicate key concealing populated agents_md must fail closed.
+    (iso_home / "rollout-dup.jsonl").write_text(
+        '{"agents_md": {"text": "host"}, "agents_md": {}}\n', encoding="utf-8"
+    )
+    with pytest.raises(adapters.InstructionLeak, match="duplicate JSON key"):
+        adapters.verify_session_record(iso, "dup")
+
+    # Nonstandard JSON constants (NaN / Infinity) must fail closed.
+    (iso_home / "rollout-nan.jsonl").write_text('{"n": NaN}\n', encoding="utf-8")
+    with pytest.raises(adapters.InstructionLeak, match="nonstandard JSON constant"):
+        adapters.verify_session_record(iso, "nan")
+
+    # Excessive nesting (including 1,100 nested arrays) must raise InstructionLeak, not RecursionError.
+    deep_payload = '{"a":' + "[" * 1100 + "]" * 1100 + "}\n"
+    (iso_home / "rollout-deep.jsonl").write_text(deep_payload, encoding="utf-8")
+    with pytest.raises(adapters.InstructionLeak, match="nesting depth"):
+        adapters.verify_session_record(iso, "deep")
+
+    # Escaped marker hidden in a JSON object key must be caught.
+    (iso_home / "rollout-key.jsonl").write_text(
+        '{"\\u003cuser_instructions\\u003e": "ok"}\n', encoding="utf-8"
+    )
+    with pytest.raises(adapters.InstructionLeak, match="decoded markers"):
+        adapters.verify_session_record(iso, "key")
+
+    # Copilot B-1: valid JSONL with raw U+2028 and U+0085 inside strings must be accepted.
+    (iso_home / "rollout-unicode.jsonl").write_text(
+        '{"type": "msg", "text": "line\u2028sep and \u0085nel"}\r\n', encoding="utf-8"
+    )
+    adapters.verify_session_record(iso, "unicode")
