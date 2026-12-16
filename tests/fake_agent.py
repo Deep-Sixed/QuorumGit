@@ -11,6 +11,7 @@ Reads the prompt from stdin and answers according to MODE:
   error       one JSON object with is_error true
   noreply     exits 0 but prints nothing useful
   crash       prints to stderr and exits 3
+  jsonfail    an is_error JSON object on stdout, nothing on stderr, exit 1
   lost        with --resume: "no session found" on stderr, exit 1
   hang        sleeps far beyond any test timeout
   spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
@@ -107,10 +108,18 @@ def main() -> int:
     elif args.mode == "error":
         print(json.dumps({"result": "quota exhausted", "session_id": session,
                           "is_error": True}))
+    elif args.mode == "jsonfail":
+        raw = os.environ.get("FAKE_JSONFAIL_STDOUT")
+        if raw is not None:
+            print(raw)
+        else:
+            print(json.dumps({"type": "result", "is_error": True, "session_id": session,
+                              "result": "usage limit reached"}))
+        return 1
     elif args.mode == "noreply":
         print(json.dumps({"session_id": session}))
     elif args.mode == "crash":
-        print("fatal: simulated crash", file=sys.stderr)
+        print(os.environ.get("FAKE_CRASH_STDERR", "fatal: simulated crash"), file=sys.stderr)
         return 3
     elif args.mode == "lost":
         if args.resume:

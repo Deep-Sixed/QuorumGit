@@ -36,22 +36,30 @@ Edit each file:
   put the script's absolute path first in both argument lists (the Codex
   example explains this). The service's PATH does not include version
   managers such as nvm.
-- For Codex and Antigravity, create the isolated home each profile points
-  at, so the agent loads no global instruction files. Each example's header
-  gives the commands; for Codex:
+- For Claude Code, Codex, and Antigravity, create the isolated home each
+  profile points at and replace both literal `/home/USER/...` paths in the
+  profile (`[env].set` and `[isolation].home`) with the same actual absolute
+  path, so the agent loads no global instruction files. Each example's header
+  gives the exact commands; for Claude Code and Codex:
 
   ```bash
+  mkdir -p ~/.quorumgit/profiles/claude-code/home && chmod 700 ~/.quorumgit/profiles/claude-code/home
   mkdir -p ~/.quorumgit/profiles/codex/home && chmod 700 ~/.quorumgit/profiles/codex/home
   ln -s ~/.codex/auth.json ~/.quorumgit/profiles/codex/home/auth.json
   ```
 
-  `adapter check` then fails if an instruction file, directory symlink, or
-  unreadable subtree is in that home (regular login-file symlinks such as
-  `auth.json` are permitted; on each turn, working-directory ancestor checks
-  fall back to exact configured `forbid` spellings for execute-only ancestors
-  such as `0711` `/home`). Record inspection is bounded (64 MiB), enforces
-  freshness and exact session identity on resume, validates `.jsonl` structure,
-  and scans binary SQLite `.db`/`-wal` files as raw UTF-8 bytes; full SQLite
+  For Claude Code, prefer `CLAUDE_CODE_OAUTH_TOKEN` (below) over symlinking
+  `~/.claude/.credentials.json` for unattended runs so login refresh cannot
+  replace the link or disturb the host session. `adapter check` then fails if
+  an instruction file, directory symlink, or unreadable subtree is in an
+  isolated home (regular login-file symlinks such as `auth.json` or
+  `.credentials.json` are permitted and not flagged as inline credentials; on
+  each turn, working-directory ancestor checks fall back to exact configured
+  `forbid` spellings for execute-only ancestors such as `0711` `/home`). Record
+  inspection is bounded (64 MiB), enforces freshness and exact session identity
+  on resume, validates `.jsonl` structure (including whitespace- and
+  escape-independent detection of `"type": "instructions"` attachments), and
+  scans binary SQLite `.db`/`-wal` files as raw UTF-8 bytes; full SQLite
   reconstruction and tool confinement are separate (AC-M2).
 
 Then check, and probe, each profile:
@@ -75,7 +83,11 @@ env -i HOME=$HOME PATH=/usr/local/bin:/usr/bin:/bin QUORUMGIT_DATA_DIR=$HOME/.qu
 ## 3. Unattended logins
 
 The agents use their own subscription logins, not API keys; the unit removes
-`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` from the environment.
+`ANTHROPIC_API_KEY` and `OPENAI_API_KEY` from the environment, and the Claude
+Code profile additionally unsets conflicting Anthropic auth, endpoint, and
+cloud-backend variables (`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`,
+`ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`,
+`CLAUDE_CODE_USE_FOUNDRY`) while preserving `CLAUDE_CODE_OAUTH_TOKEN`.
 
 - **Interactive logins can expire.** `claude auth status` shows the Claude
   Code login's expiry. If it does not refresh by itself, create a long-lived

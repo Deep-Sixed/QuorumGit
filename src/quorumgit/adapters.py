@@ -952,6 +952,23 @@ def _read_record_bounded(
     return data, snap
 
 
+def _parse_structural_kv_markers(markers: tuple[str, ...]) -> tuple[tuple[str, str, str], ...]:
+    """Extract JSON key:value string markers (e.g. '\"type\":\"instructions\"') for structural checks."""
+    parsed: list[tuple[str, str, str]] = []
+    for marker in markers:
+        if ":" not in marker or '"' not in marker:
+            continue
+        try:
+            obj = json.loads("{" + marker + "}")
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and len(obj) == 1:
+            ((k, v),) = obj.items()
+            if isinstance(k, str) and isinstance(v, str):
+                parsed.append((k.casefold(), v.casefold(), marker))
+    return tuple(parsed)
+
+
 def _inspect_jsonl_record(
     path: Path, data: bytes, markers: tuple[str, ...], session: str
 ) -> None:
@@ -963,17 +980,34 @@ def _inspect_jsonl_record(
             f"isolation: session record {path.name} is not valid UTF-8 JSONL"
         ) from exc
 
+    structural_kv = _parse_structural_kv_markers(markers)
+
     def _scan_object(root_obj: dict[str, Any], line_no: int) -> None:
         stack: list[Any] = [root_obj]
         while stack:
             node = stack.pop()
             if isinstance(node, dict):
                 for k, v in node.items():
+                    k_cf = k.casefold()
                     if k == "agents_md" and v not in ({}, None, "", []):
                         raise InstructionLeak(
                             f"isolation: session {session} loaded host instructions "
                             f"(non-empty agents_md in {path.name}:{line_no}); reply discarded"
                         )
+                    if k_cf == "type" and isinstance(v, str) and v.casefold() == "instructions":
+                        raise InstructionLeak(
+                            f"isolation: session {session} loaded host instructions "
+                            f"(instruction attachment in {path.name}:{line_no}); reply discarded"
+                        )
+                    if isinstance(v, str):
+                        v_cf = v.casefold()
+                        for mk_cf, mv_cf, raw_marker in structural_kv:
+                            if k_cf == mk_cf and v_cf == mv_cf:
+                                raise InstructionLeak(
+                                    f"isolation: session {session} loaded host instructions "
+                                    f"(structural marker {raw_marker!r} in {path.name}:{line_no}); "
+                                    "reply discarded"
+                                )
                     key_hits = [m for m in markers if m in k]
                     if key_hits:
                         raise InstructionLeak(
@@ -1449,9 +1483,9 @@ def parse_output(
     """The reply text and session id, from the fields the profile declares only."""
     if _reported_error(profile, stdout):
         detail = _extract(profile.result, stdout, last=True)
-        raise InvocationFailed(
-            f"{profile.name} reported an error: {str(detail)[:500]}"
-        )
+        classified = _classify_error_text(str(detail)) if detail is not None else None
+        summary = classified or "unclassified_error: CLI reported an error (details omitted)"
+        raise InvocationFailed(f"{profile.name} reported an error: {summary}")
     if profile.result.source == "out_file":
         text = out_file_text
     else:
@@ -1615,7 +1649,8 @@ def run(
                                            for m in profile.session_lost_markers):
                 raise SessionLost(f"{profile.name}: session {session} no longer exists.")
             raise InvocationFailed(
-                f"{profile.name} exited {proc.returncode}: {stderr.strip()[-500:]}"
+                f"{profile.name} exited {proc.returncode}: "
+                f"{_failure_detail(stderr, stdout, profile=profile)}"
             )
         out_text = None
         if out_file is not None and out_file.is_file():
@@ -1650,6 +1685,187 @@ def run(
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+_MAX_ERROR_JSON_SCAN_CHARS = 1_048_576
+_MAX_ERROR_TEXT_SCAN_CHARS = 16_384
+
+_FAILURE_CLASSES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "usage_limit",
+        "quota exhausted or usage limit reached",
+        re.compile(
+            r"\b(?:usage\s+limit|weekly\s+limit|daily\s+limit|monthly\s+limit|"
+            r"plan\s+limit|spending\s+limit|quota\s+(?:exhausted|exceeded|limit)|"
+            r"out\s+of\s+(?:quota|credits)|credit\s+balance|hit\s+your\s+limit|"
+            r"limit\s+reached)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "rate_limited",
+        "rate limit exceeded",
+        re.compile(
+            r"\b(?:rate\s*[- ]?limit(?:ed|s)?|too\s+many\s+requests|"
+            r"(?:http|status)\s*:?\s*429)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "auth_failed",
+        "authentication or login failed",
+        re.compile(
+            r"\b(?:not\s+logged\s+in|login\s+required|sign\s+in\s+required|"
+            r"please\s+sign\s+in|unauthorized|authentication\s+failed|"
+            r"invalid\s+(?:api[\s_-]?key|token|credentials?)|token\s+expired|"
+            r"oauth\s+(?:error|failed|expired)|(?:http|status)\s*:?\s*401)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "permission_denied",
+        "permission or access denied",
+        re.compile(
+            r"\b(?:permission\s+denied|access\s+denied|forbidden|"
+            r"not\s+authorized|(?:http|status)\s*:?\s*403)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_unavailable",
+        "model or upstream service unavailable",
+        re.compile(
+            r"\b(?:overloaded|service\s+unavailable|temporarily\s+unavailable|"
+            r"model\s+not\s+found|bad\s+gateway|(?:http|status)\s*:?\s*(?:502|503|529))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "network_error",
+        "network or upstream connection failed",
+        re.compile(
+            r"\b(?:connection\s+(?:refused|reset|closed|timed\s+out)|"
+            r"network\s+error|dns\s+(?:error|failed)|enotfound|econnrefused|"
+            r"econnreset|etimedout|timed\s+out|timeout)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "invalid_request",
+        "invalid CLI request or arguments",
+        re.compile(
+            r"\b(?:invalid\s+request|unknown\s+(?:option|flag)|"
+            r"unrecognized\s+arguments?|context\s+(?:length|window)|"
+            r"prompt\s+is\s+too\s+long|(?:http|status)\s*:?\s*400)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+def _classify_error_text(text: str) -> str | None:
+    """Map diagnostic text to a fixed, allowlisted classification summary.
+
+    Never echoes arbitrary CLI text into the returned string so prompts,
+    replies, credentials, or account identifiers cannot leak into persistent
+    alerts, audit records, or logs.
+    """
+    if not text:
+        return None
+    sample = (
+        text
+        if len(text) <= _MAX_ERROR_TEXT_SCAN_CHARS
+        else text[: _MAX_ERROR_TEXT_SCAN_CHARS // 2]
+        + "\n"
+        + text[-(_MAX_ERROR_TEXT_SCAN_CHARS // 2) :]
+    )
+    for code, summary, pattern in _FAILURE_CLASSES:
+        if pattern.search(sample):
+            return f"{code}: {summary}"
+    return None
+
+
+def _extract_structured_error_texts(
+    stdout: str, profile: Profile | None = None
+) -> tuple[bool, list[str]]:
+    """Extract candidate strings strictly from recognized error fields in JSON/JSONL stdout."""
+    trimmed = stdout.strip()
+    if not trimmed:
+        return False, []
+    if len(trimmed) > _MAX_ERROR_JSON_SCAN_CHARS:
+        return trimmed.startswith("{"), []
+    if profile is not None and profile.result.source == "stdout_jsonl":
+        docs = _jsonl_events(trimmed)
+    else:
+        single = _json_document(trimmed)
+        if isinstance(single, dict):
+            docs = [single]
+        else:
+            docs = _jsonl_events(trimmed)
+    if not docs:
+        return False, []
+
+    candidates: list[str] = []
+    for obj in docs:
+        err_val = obj.get("error")
+        has_err_field = err_val not in (None, False, "", {}, [])
+        is_error_obj = (
+            bool(obj.get("is_error"))
+            or obj.get("type") == "error"
+            or has_err_field
+            or (
+                profile is not None
+                and bool(profile.error_path)
+                and bool(_resolve(obj, profile.error_path))
+            )
+        )
+        if isinstance(err_val, str):
+            candidates.append(err_val)
+        elif isinstance(err_val, dict):
+            for field in ("message", "type", "code", "reason"):
+                val = err_val.get(field)
+                if isinstance(val, str):
+                    candidates.append(val)
+        if is_error_obj:
+            for field in ("result", "message", "subtype"):
+                val = obj.get(field)
+                if isinstance(val, str):
+                    candidates.append(val)
+            if profile is not None and profile.result.path:
+                val = _resolve(obj, profile.result.path)
+                if isinstance(val, str):
+                    candidates.append(val)
+    return True, candidates
+
+
+def _failure_detail(stderr: str, stdout: str, *, profile: Profile | None = None) -> str:
+    """Sanitized failure summary for a non-zero exit using allowlisted classifications only.
+
+    Some CLIs in JSON output mode report errors (such as an exhausted usage
+    limit or refused login) on stdout with an empty stderr. Raw stderr and raw
+    stdout are never copied into the exception: only allowlisted classifications
+    with fixed summaries are returned so prompts, replies, session IDs, and
+    credentials cannot leak into delivery rows, audit records, alerts, or logs.
+    """
+    if stderr.strip():
+        classified = _classify_error_text(stderr)
+        if classified is not None:
+            return classified
+        return "unclassified_error: CLI exited with error (stderr omitted)"
+    if stdout.strip():
+        is_json, candidates = _extract_structured_error_texts(stdout, profile)
+        if is_json:
+            for candidate in candidates:
+                classified = _classify_error_text(candidate)
+                if classified is not None:
+                    return classified
+            if candidates:
+                return "unclassified_error: CLI reported an error (stdout omitted)"
+            return "unclassified_error: CLI exited with error (stdout omitted)"
+        classified = _classify_error_text(stdout)
+        if classified is not None:
+            return classified
+        return "unclassified_error: CLI exited with error (stdout omitted)"
+    return "no_output: CLI exited without diagnostic output"
 
 
 PROBE_PROMPT = "Reply with exactly the word OK and nothing else."
