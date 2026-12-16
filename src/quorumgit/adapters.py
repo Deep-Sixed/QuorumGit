@@ -74,15 +74,23 @@ a profile moves with ``env.set``. ``[isolation]`` names that directory and
 QuorumGit then checks it on every turn, failing closed:
 
 * before the program starts, the home and the room's working directory must
-  hold no file or directory named in ``forbid`` (outside ``ignore``), the
-  names that CLI reads instructions from;
-* after it finishes, the session record the CLI wrote under the home
-  (``records``, with ``{session}``) must exist and contain none of
-  ``record_forbid``, the markers that CLI uses when it injects host
-  instructions. Otherwise the reply is discarded and the turn fails.
+  hold no file or directory named in ``forbid`` (outside ``ignore``), no
+  directory symlinks, no unreadable subtrees, and no inherited forbidden
+  files in ancestor directories of the working directory (on execute-only
+  ancestors that cannot be listed, such as ``0711`` ``/home``, ancestor
+  checks fall back to exact configured spellings via ``lstat``);
+* after it finishes, the CLI must report a valid session id matching the
+  requested session on resume, and exactly one fresh, regular-file logical
+  session record (primary plus optional matching ``-wal`` sidecar) under the
+  home must exist within the bounded read limit and contain none of
+  ``record_forbid``. For ``.jsonl`` records QuorumGit also validates JSONL
+  structure and checks decoded strings and populated ``agents_md`` fields;
+  binary SQLite ``.db``/``-wal`` files are scanned as raw UTF-8 bytes
+  (best-effort; full SQLite semantic reconstruction is out of scope).
 
-These checks find known instruction sources by name and marker; they are
-requalified per CLI version. They do not confine tools.
+These checks find known instruction sources by name and marker under the
+trusted-operator-CLI model; they are requalified per CLI version. They do
+not confine tools.
 
 ``[observe]`` never affects a turn: it is read only by capability probes
 (``quorumgit adapter capabilities``, :mod:`quorumgit.capabilities`).
@@ -90,7 +98,9 @@ requalified per CLI version. They do not confine tools.
 
 from __future__ import annotations
 
+import fnmatch
 import glob
+import hashlib
 import json
 import os
 import re
@@ -113,12 +123,64 @@ PROFILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 _JSON_PATH = re.compile(r"^\$(\.[A-Za-z_][A-Za-z0-9_]*)+$")
 _KNOWN_PLACEHOLDERS = {"workdir", "session", "out_file"}
-_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SESSION_ID = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,127}$")
 
 RESULT_SOURCES = ("stdout_json", "stdout_jsonl", "out_file")
 SESSION_SOURCES = ("stdout_json", "stdout_jsonl", "none")
 MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 KILL_GRACE_SECONDS = 5.0
+MAX_RECORD_BYTES = 64 * 1024 * 1024  # 64 MiB bounded record inspection cap
+_READ_CHUNK_BYTES = 64 * 1024
+_MAX_JSON_DEPTH = 128
+_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+class _StrictJSONError(ValueError):
+    """Strict RFC 8259 JSON violation (duplicate keys, nonstandard constant, excess depth)."""
+
+
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split strictly on LF/CRLF protocol boundaries (never U+2028/U+2029/U+0085)."""
+    return [line.removesuffix("\r") for line in text.split("\n")]
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise _StrictJSONError(f"nonstandard JSON constant: {token}")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise _StrictJSONError(f"duplicate JSON key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _loads_strict(text: str) -> Any:
+    """Parse strict JSON: reject duplicate keys, NaN/Infinity, and excessive nesting."""
+    try:
+        parsed = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=_reject_json_constant,
+        )
+    except RecursionError as exc:
+        raise _StrictJSONError("JSON nesting depth exceeded") from exc
+    stack: list[tuple[Any, int]] = [(parsed, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > _MAX_JSON_DEPTH:
+            raise _StrictJSONError(f"JSON nesting depth exceeds {_MAX_JSON_DEPTH}")
+        if isinstance(node, dict):
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    stack.append((item, depth + 1))
+    return parsed
 
 
 class AdapterError(RuntimeError):
@@ -407,11 +469,42 @@ def parse_profile(name: str, text: str, *, source_path: Path | None = None) -> P
     )
 
 
+def _valid_session_id(value: Any) -> bool:
+    return isinstance(value, str) and _SESSION_ID.fullmatch(value) is not None
+
+
+def _current_uid() -> int | None:
+    if os.name != "posix":
+        return None
+    fn = getattr(os, "geteuid", None) or getattr(os, "getuid", None)
+    return fn() if fn is not None else None
+
+
 def _relative(value: str, key: str) -> str:
     parts = Path(value).parts
-    if not value or os.path.isabs(value) or ".." in parts or "\\" in value:
+    if (
+        not value
+        or "\x00" in value
+        or os.path.isabs(value)
+        or ".." in parts
+        or "\\" in value
+        or parts == (".",)
+        or value.startswith(("~", "$"))
+    ):
         raise ProfileError(f"{key} entries must be relative paths without '..'.")
     return value
+
+
+def _is_literal_abs_path(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and "\x00" not in value
+        and "~" not in value
+        and "$" not in value
+        and ".." not in Path(value).parts
+        and os.path.isabs(value)
+    )
 
 
 def _isolation(name: str, table: Any, env_set: Mapping[str, str],
@@ -422,15 +515,26 @@ def _isolation(name: str, table: Any, env_set: Mapping[str, str],
     if unknown:
         raise ProfileError(f"Profile {name}: [isolation] has unknown keys {sorted(unknown)}")
     home = table.get("home")
-    if not isinstance(home, str) or not os.path.isabs(home):
-        raise ProfileError(f"Profile {name}: isolation.home must be an absolute path.")
-    if home not in env_set.values():
+    if not _is_literal_abs_path(home):
+        raise ProfileError(
+            f"Profile {name}: isolation.home must be a literal absolute path "
+            "without '~', '$', or '..'."
+        )
+    assert isinstance(home, str)
+    norm_home = os.path.normpath(home)
+    norm_env_values = {
+        os.path.normpath(v) for v in env_set.values() if _is_literal_abs_path(v)
+    }
+    if norm_home not in norm_env_values:
         raise ProfileError(
             f"Profile {name}: isolation.home must be the directory the CLI is "
-            "pointed at, so it must also be a value in env.set."
+            "pointed at, so it must also be a literal absolute path value in env.set."
         )
     forbid = _string_list(table.get("forbid"), "isolation.forbid")
-    if not forbid or any(not f or "/" in f or "\\" in f for f in forbid):
+    if not forbid or any(
+        not f or "/" in f or "\\" in f or "\x00" in f or f in (".", "..")
+        for f in forbid
+    ):
         raise ProfileError(
             f"Profile {name}: isolation.forbid must list the plain file names the "
             "CLI reads instructions from."
@@ -449,13 +553,17 @@ def _isolation(name: str, table: Any, env_set: Mapping[str, str],
     record_forbid = _string_list(table.get("record_forbid", []), "isolation.record_forbid")
     if any(not m for m in record_forbid):
         raise ProfileError(f"Profile {name}: isolation.record_forbid has an empty marker.")
+    if any("\n" in m or "\r" in m for m in record_forbid):
+        raise ProfileError(
+            f"Profile {name}: isolation.record_forbid markers must not contain newlines."
+        )
     if bool(records) != bool(record_forbid):
         raise ProfileError(
             f"Profile {name}: isolation.records and isolation.record_forbid go together."
         )
     if records and session.source == "none":
         raise ProfileError(f"Profile {name}: isolation.records needs a [session] source.")
-    return Isolation(home=Path(home), forbid=forbid, ignore=ignore,
+    return Isolation(home=Path(norm_home), forbid=forbid, ignore=ignore,
                      records=records, record_forbid=record_forbid)
 
 
@@ -555,38 +663,241 @@ def _observe(name: str, table: Any, isolation: Isolation | None) -> Observe:
 # ---------------------------------------------------------------- isolation
 
 
-def _forbidden_entries(root: Path, forbid: tuple[str, ...],
-                       ignore: tuple[str, ...]) -> list[str]:
-    """Relative paths under root named in forbid, never following links."""
-    found = []
-    skip = {Path(i) for i in ignore}
-    for current, dirs, files in os.walk(root, followlinks=False):
-        rel = Path(current).relative_to(root)
-        dirs[:] = sorted(d for d in dirs if rel / d not in skip)
-        for entry in (*dirs, *files):
-            if entry in forbid:
-                found.append(str(rel / entry))
-    return sorted(found)
+def _is_reparse_or_symlink(path: Path, st: os.stat_result) -> bool:
+    """True for POSIX/Windows symlinks, Windows directory junctions, or reparse points."""
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+    if getattr(st, "st_reparse_tag", 0):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(path):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _child_reject_group_write(home_st: os.stat_result) -> bool:
+    """Permit UPG umask (0002) group-write on children only when home is non-traversable."""
+    if os.name != "posix":
+        return True
+    return bool(home_st.st_mode & (stat.S_IXGRP | stat.S_IXOTH))
+
+
+def _posix_owner_mode_problems(
+    st: os.stat_result,
+    target: Path,
+    label: str,
+    *,
+    reject_group_write: bool = True,
+) -> list[str]:
+    if os.name != "posix":
+        return []
+    problems: list[str] = []
+    bad_bits = stat.S_IWOTH | (stat.S_IWGRP if reject_group_write else 0)
+    if st.st_mode & bad_bits:
+        problems.append(f"{label} is writable by other users: {target}")
+    uid = _current_uid()
+    if uid is not None and st.st_uid != uid:
+        problems.append(f"{label} is not owned by the user running quorumgit: {target}")
+    return problems
+
+
+def _inspect_home_dir(home: Path) -> os.stat_result:
+    """Validate isolation home root with lstat, ownership, mode, and non-symlink checks."""
+    try:
+        home_st = os.lstat(home)
+    except OSError as exc:
+        raise InstructionLeak(f"isolation: cannot inspect home {home}: {exc}") from exc
+    if _is_reparse_or_symlink(home, home_st) or not stat.S_ISDIR(home_st.st_mode):
+        raise InstructionLeak(f"isolation: invalid home directory {home}")
+    owner_probs = _posix_owner_mode_problems(home_st, home, "isolation home")
+    if owner_probs:
+        raise InstructionLeak("isolation: " + "; ".join(owner_probs))
+    return home_st
+
+
+def _scan_tree(
+    root: Path,
+    forbid: tuple[str, ...],
+    ignore: tuple[str, ...],
+    *,
+    context: str,
+) -> list[str]:
+    """Fail-closed scan under root for forbidden names, directory symlinks, and unreadable dirs."""
+    problems: list[str] = []
+    skip_paths = sorted({Path(os.path.normpath(i)) for i in ignore})
+    skip_norm = {os.path.normcase(str(p)) for p in skip_paths}
+    forbid_folded = {name.casefold() for name in forbid}
+
+    # Check ignored subtree roots and their ancestors for symlink/junction redirection.
+    for ign in skip_paths:
+        cur = root
+        for part in ign.parts:
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                problems.append(f"unreadable path in {context}: {cur.relative_to(root)} ({exc})")
+                break
+            if _is_reparse_or_symlink(cur, st):
+                problems.append(f"directory symlink in {context}: {cur.relative_to(root)}")
+                break
+
+    def _on_walk_error(exc: OSError) -> None:
+        bad = getattr(exc, "filename", None)
+        if bad:
+            try:
+                rel_bad = Path(bad).relative_to(root)
+            except ValueError:
+                rel_bad = Path(bad)
+            problems.append(f"unreadable directory in {context}: {rel_bad}")
+        else:
+            problems.append(f"unreadable directory in {context}: {exc}")
+
+    for current_str, dirs, files in os.walk(root, followlinks=False, onerror=_on_walk_error):
+        current = Path(current_str)
+        rel = current.relative_to(root)
+        next_dirs: list[str] = []
+        for d in sorted(dirs):
+            full = current / d
+            entry_rel = rel / d
+            entry_norm = os.path.normcase(str(entry_rel))
+            try:
+                st = os.lstat(full)
+            except OSError:
+                problems.append(f"unreadable entry in {context}: {entry_rel}")
+                continue
+            is_link = _is_reparse_or_symlink(full, st)
+            if d.casefold() in forbid_folded and entry_norm not in skip_norm:
+                problems.append(f"instruction file in {context}: {entry_rel}")
+            if is_link:
+                problems.append(f"directory symlink in {context}: {entry_rel}")
+                continue
+            if entry_norm not in skip_norm:
+                next_dirs.append(d)
+        dirs[:] = next_dirs
+
+        for f in sorted(files):
+            full = current / f
+            entry_rel = rel / f
+            try:
+                st = os.lstat(full)
+            except OSError:
+                problems.append(f"unreadable entry in {context}: {entry_rel}")
+                continue
+            if f.casefold() in forbid_folded:
+                problems.append(f"instruction file in {context}: {entry_rel}")
+            elif _is_reparse_or_symlink(full, st):
+                # Allow documented regular-file login symlinks (e.g. auth.json),
+                # but fail closed unless the target is proven to be a regular file.
+                try:
+                    target_st = os.stat(full)
+                except OSError as exc:
+                    problems.append(
+                        f"unverifiable symlink in {context}: {entry_rel} ({exc})"
+                    )
+                else:
+                    if stat.S_ISDIR(target_st.st_mode):
+                        problems.append(f"directory symlink in {context}: {entry_rel}")
+                    elif not stat.S_ISREG(target_st.st_mode):
+                        problems.append(f"non-regular symlink in {context}: {entry_rel}")
+
+    return sorted(set(problems))
+
+
+def _scan_workdir_ancestors(workdir: Path, forbid: tuple[str, ...]) -> list[str]:
+    """Non-recursively check ancestor directories of workdir for inherited instruction files.
+
+    Uses ``os.scandir`` for case-insensitive matching when readable. On execute-only
+    ancestors (e.g. ``chmod 0711 /home`` on hardened Linux hosts) where listing is
+    denied, falls back to exact-spelling ``os.lstat`` for each configured ``forbid``
+    entry (failing closed if ``lstat`` itself raises ``PermissionError``). This
+    preserves compatibility with hardened host layouts at the cost of reduced
+    case-variant detection on non-listable ancestors.
+    """
+    problems: list[str] = []
+    forbid_folded = {name.casefold() for name in forbid}
+    seen: set[Path] = set()
+    ancestors: list[Path] = []
+    for base in (Path(os.path.abspath(workdir)), workdir.resolve()):
+        for parent in base.parents:
+            if parent not in seen:
+                seen.add(parent)
+                ancestors.append(parent)
+    for anc in ancestors:
+        try:
+            with os.scandir(anc) as it:
+                for entry in it:
+                    if entry.name.casefold() in forbid_folded:
+                        problems.append(
+                            f"inherited instruction file in ancestor directory: {anc / entry.name}"
+                        )
+            continue
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            # An execute-only ancestor (e.g. chmod 0711 /home) cannot be listed
+            # with scandir, so fall back to direct lstat of each forbidden name
+            # and still fail closed if lstat itself raises PermissionError.
+            pass
+        for name in forbid:
+            cand = anc / name
+            try:
+                os.lstat(cand)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                problems.append(f"unreadable ancestor directory for working directory: {anc}")
+                break
+            problems.append(f"inherited instruction file in ancestor directory: {cand}")
+    return sorted(set(problems))
 
 
 def isolation_problems(iso: Isolation, workdir: Path | None = None) -> list[str]:
     """What would make a turn under this isolation fail before it starts."""
-    if not iso.home.is_dir():
+    try:
+        home_st = os.lstat(iso.home)
+    except FileNotFoundError:
         return [f"isolation home does not exist: {iso.home}"]
-    problems = []
-    if os.name == "posix" and iso.home.stat().st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        problems.append(f"isolation home is writable by other users: {iso.home}")
-    for rel in _forbidden_entries(iso.home, iso.forbid, iso.ignore):
-        problems.append(f"instruction file in isolation home: {rel}")
-    if workdir is not None and workdir.is_dir():
-        for rel in _forbidden_entries(workdir, iso.forbid, ()):
-            problems.append(f"instruction file in working directory: {rel}")
+    except OSError as exc:
+        return [f"cannot inspect isolation home: {iso.home} ({exc})"]
+    if _is_reparse_or_symlink(iso.home, home_st):
+        return [f"isolation home must not be a symlink: {iso.home}"]
+    if not stat.S_ISDIR(home_st.st_mode):
+        return [f"isolation home is not a directory: {iso.home}"]
+
+    problems = _posix_owner_mode_problems(home_st, iso.home, "isolation home")
+    problems.extend(_scan_tree(iso.home, iso.forbid, iso.ignore, context="isolation home"))
+
+    if workdir is not None:
+        try:
+            wd_st = os.lstat(workdir)
+        except FileNotFoundError:
+            wd_st = None
+        except OSError as exc:
+            problems.append(f"cannot inspect working directory: {workdir} ({exc})")
+            wd_st = None
+        if wd_st is not None:
+            if _is_reparse_or_symlink(workdir, wd_st):
+                problems.append(f"working directory must not be a symlink: {workdir}")
+            elif stat.S_ISDIR(wd_st.st_mode):
+                problems.extend(
+                    _scan_tree(workdir, iso.forbid, (), context="working directory")
+                )
+        problems.extend(_scan_workdir_ancestors(workdir, iso.forbid))
     return problems
 
 
 def session_record_paths(iso: Isolation, session: str) -> list[Path]:
     """The files the CLI keeps this session's record in, under its home."""
-    if not _SESSION_ID.match(session):
+    if not _valid_session_id(session):
         return []
     paths: set[Path] = set()
     for pattern in iso.records:
@@ -595,23 +906,544 @@ def session_record_paths(iso: Isolation, session: str) -> list[Path]:
     return sorted(paths)
 
 
-def verify_session_record(iso: Isolation, session: str | None) -> None:
-    """The CLI's own record of this session must show no injected instructions."""
+@dataclass(frozen=True)
+class _FileSnap:
+    dev: int
+    ino: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    sha256: bytes
+
+
+def _validate_record_path(home: Path, rel_str: str) -> Path:
+    """Validate home and every path component down to a regular record file."""
+    home_st = _inspect_home_dir(home)
+    child_reject_group_write = _child_reject_group_write(home_st)
+
+    rel = Path(rel_str)
+    if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+        raise InstructionLeak(f"isolation: record path escapes home: {rel_str}")
+
+    cur = home
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            raise InstructionLeak(f"isolation: cannot inspect record directory {cur.name}: {exc}") from exc
+        if _is_reparse_or_symlink(cur, st):
+            raise InstructionLeak(f"isolation: record path traverses symlinked directory: {rel_str}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise InstructionLeak(f"isolation: record parent is not a directory: {rel_str}")
+        dir_probs = _posix_owner_mode_problems(
+            st, cur, "session record directory", reject_group_write=child_reject_group_write
+        )
+        if dir_probs:
+            raise InstructionLeak("isolation: " + "; ".join(dir_probs))
+
+    leaf = cur / rel.parts[-1]
+    try:
+        leaf_st = os.lstat(leaf)
+    except OSError as exc:
+        raise InstructionLeak(f"isolation: cannot inspect session record {leaf.name}: {exc}") from exc
+    if _is_reparse_or_symlink(leaf, leaf_st):
+        raise InstructionLeak(f"isolation: session record must not be a symlink: {leaf.name}")
+    if not stat.S_ISREG(leaf_st.st_mode):
+        raise InstructionLeak(f"isolation: session record is not a regular file: {leaf.name}")
+    leaf_probs = _posix_owner_mode_problems(
+        leaf_st, leaf, "session record", reject_group_write=child_reject_group_write
+    )
+    if leaf_probs:
+        raise InstructionLeak("isolation: " + "; ".join(leaf_probs))
+    return leaf
+
+
+def _read_record_bounded(
+    path: Path,
+    markers: tuple[str, ...],
+    *,
+    session: str,
+    max_bytes: int = MAX_RECORD_BYTES,
+    reject_group_write: bool = True,
+) -> tuple[bytes, _FileSnap]:
+    """Open regular record defensively, read bounded chunks with overlap, verify stability."""
+    st_path_before: os.stat_result | None = None
+    if os.name != "posix":
+        try:
+            st_path_before = os.lstat(path)
+        except OSError as exc:
+            raise InstructionLeak(
+                f"isolation: cannot stat session record {path.name}: {exc}"
+            ) from exc
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise InstructionLeak(f"isolation: cannot open session record {path.name}: {exc}") from exc
+
+    encoded_markers = [m.encode("utf-8") for m in markers]
+    overlap = max((len(m) for m in encoded_markers), default=0)
+    tail = b""
+    chunks: list[bytes] = []
+    total = 0
+    hasher = hashlib.sha256()
+    exc_in_flight = False
+
+    try:
+        try:
+            st_before = os.fstat(fd)
+        except OSError as exc:
+            raise InstructionLeak(
+                f"isolation: cannot stat open session record {path.name}: {exc}"
+            ) from exc
+        if not stat.S_ISREG(st_before.st_mode):
+            raise InstructionLeak(f"isolation: session record is not a regular file: {path.name}")
+        fd_probs = _posix_owner_mode_problems(
+            st_before, path, "session record", reject_group_write=reject_group_write
+        )
+        if fd_probs:
+            raise InstructionLeak("isolation: " + "; ".join(fd_probs))
+        if st_before.st_size > max_bytes:
+            raise InstructionLeak(
+                f"isolation: session record {path.name} exceeds {max_bytes} byte limit"
+            )
+
+        while True:
+            try:
+                chunk = os.read(fd, _READ_CHUNK_BYTES)
+            except OSError as exc:
+                raise InstructionLeak(
+                    f"isolation: error reading session record {path.name}: {exc}"
+                ) from exc
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise InstructionLeak(
+                    f"isolation: session record {path.name} exceeds {max_bytes} byte limit"
+                )
+            if encoded_markers:
+                window = tail + chunk
+                hits = [m for m, mb in zip(markers, encoded_markers, strict=True) if mb in window]
+                if hits:
+                    raise InstructionLeak(
+                        f"isolation: session {session} loaded host instructions "
+                        f"(markers {hits} in {path.name}); reply discarded"
+                    )
+                if overlap > 1:
+                    tail = window[-(overlap - 1):]
+            hasher.update(chunk)
+            chunks.append(chunk)
+
+        try:
+            st_after = os.fstat(fd)
+        except OSError as exc:
+            raise InstructionLeak(
+                f"isolation: cannot re-stat session record {path.name}: {exc}"
+            ) from exc
+        try:
+            st_path = os.lstat(path)
+        except OSError as exc:
+            raise InstructionLeak(
+                f"isolation: session record vanished during verification: {path.name}"
+            ) from exc
+        # On Windows (Python 3.12+), os.lstat().st_ctime_ns reports NTFS ChangeTime
+        # while os.fstat().st_ctime_ns reports CreationTime, so compare fstat-to-fstat
+        # and lstat-to-lstat on non-POSIX while comparing fstat-to-lstat on POSIX.
+        ctime_mismatch = (
+            st_before.st_ctime_ns != st_after.st_ctime_ns
+            or (
+                st_before.st_ctime_ns != st_path.st_ctime_ns
+                if os.name == "posix"
+                else (
+                    st_path_before is not None
+                    and st_path_before.st_ctime_ns != st_path.st_ctime_ns
+                )
+            )
+        )
+        if (
+            not stat.S_ISREG(st_after.st_mode)
+            or _is_reparse_or_symlink(path, st_path)
+            or not stat.S_ISREG(st_path.st_mode)
+            or (st_before.st_dev, st_before.st_ino) != (st_after.st_dev, st_after.st_ino)
+            or (st_before.st_dev, st_before.st_ino) != (st_path.st_dev, st_path.st_ino)
+            or st_before.st_size != total
+            or st_after.st_size != total
+            or st_path.st_size != total
+            or st_before.st_mtime_ns != st_after.st_mtime_ns
+            or st_before.st_mtime_ns != st_path.st_mtime_ns
+            or ctime_mismatch
+        ):
+            raise InstructionLeak(
+                f"isolation: session record changed during verification: {path.name}"
+            )
+    except BaseException:
+        exc_in_flight = True
+        raise
+    finally:
+        try:
+            os.close(fd)
+        except OSError as exc:
+            if not exc_in_flight:
+                raise InstructionLeak(
+                    f"isolation: error closing session record {path.name}: {exc}"
+                ) from exc
+
+    data = b"".join(chunks)
+    snap = _FileSnap(
+        dev=st_after.st_dev,
+        ino=st_after.st_ino,
+        size=st_after.st_size,
+        mtime_ns=st_after.st_mtime_ns,
+        ctime_ns=st_after.st_ctime_ns,
+        sha256=hasher.digest(),
+    )
+    return data, snap
+
+
+def _parse_structural_kv_markers(markers: tuple[str, ...]) -> tuple[tuple[str, str, str], ...]:
+    """Extract JSON key:value string markers (e.g. '\"type\":\"instructions\"') for structural checks."""
+    parsed: list[tuple[str, str, str]] = []
+    for marker in markers:
+        if ":" not in marker or '"' not in marker:
+            continue
+        try:
+            obj = json.loads("{" + marker + "}")
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and len(obj) == 1:
+            ((k, v),) = obj.items()
+            if isinstance(k, str) and isinstance(v, str):
+                parsed.append((k.casefold(), v.casefold(), marker))
+    return tuple(parsed)
+
+
+def _inspect_jsonl_record(
+    path: Path, data: bytes, markers: tuple[str, ...], session: str
+) -> None:
+    """Bounded strict structural & decoded-string check for JSONL session records."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InstructionLeak(
+            f"isolation: session record {path.name} is not valid UTF-8 JSONL"
+        ) from exc
+
+    structural_kv = _parse_structural_kv_markers(markers)
+
+    def _scan_object(root_obj: dict[str, Any], line_no: int) -> None:
+        stack: list[Any] = [root_obj]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    k_cf = k.casefold()
+                    if k == "agents_md" and v not in ({}, None, "", []):
+                        raise InstructionLeak(
+                            f"isolation: session {session} loaded host instructions "
+                            f"(non-empty agents_md in {path.name}:{line_no}); reply discarded"
+                        )
+                    if k_cf == "type" and isinstance(v, str) and v.casefold() == "instructions":
+                        raise InstructionLeak(
+                            f"isolation: session {session} loaded host instructions "
+                            f"(instruction attachment in {path.name}:{line_no}); reply discarded"
+                        )
+                    if isinstance(v, str):
+                        v_cf = v.casefold()
+                        for mk_cf, mv_cf, raw_marker in structural_kv:
+                            if k_cf == mk_cf and v_cf == mv_cf:
+                                raise InstructionLeak(
+                                    f"isolation: session {session} loaded host instructions "
+                                    f"(structural marker {raw_marker!r} in {path.name}:{line_no}); "
+                                    "reply discarded"
+                                )
+                    key_hits = [m for m in markers if m in k]
+                    if key_hits:
+                        raise InstructionLeak(
+                            f"isolation: session {session} loaded host instructions "
+                            f"(decoded markers {key_hits} in {path.name}:{line_no}); reply discarded"
+                        )
+                    stack.append(v)
+            elif isinstance(node, list):
+                stack.extend(node)
+            elif isinstance(node, str):
+                hits = [m for m in markers if m in node]
+                if hits:
+                    raise InstructionLeak(
+                        f"isolation: session {session} loaded host instructions "
+                        f"(decoded markers {hits} in {path.name}:{line_no}); reply discarded"
+                    )
+
+    parsed_lines = 0
+    for line_no, raw_line in enumerate(_split_jsonl_lines(text), 1):
+        stripped = raw_line.strip(" \t\r")
+        if not stripped:
+            continue
+        try:
+            obj = _loads_strict(stripped)
+        except ValueError as exc:
+            raise InstructionLeak(
+                f"isolation: malformed JSONL in session record {path.name}:{line_no}: {exc}"
+            ) from exc
+        if not isinstance(obj, dict):
+            raise InstructionLeak(
+                f"isolation: non-object JSONL entry in session record {path.name}:{line_no}"
+            )
+        parsed_lines += 1
+        _scan_object(obj, line_no)
+    if parsed_lines == 0:
+        raise InstructionLeak(f"isolation: empty JSONL session record: {path.name}")
+
+
+def _match_record_pattern(home: Path, resolved_pattern: str) -> list[str]:
+    """Match a relative POSIX glob pattern under home, failing closed on filesystem errors."""
+    parts = [p for p in resolved_pattern.split("/") if p and p != "."]
+    if not parts:
+        return []
+
+    results: list[str] = []
+
+    def _walk(cur_dir: Path, rel_parts: tuple[str, ...], idx: int) -> None:
+        seg = parts[idx]
+        is_last = idx == len(parts) - 1
+
+        if seg == "**":
+            if is_last:
+                if rel_parts:
+                    results.append("/".join(rel_parts))
+            else:
+                _walk(cur_dir, rel_parts, idx + 1)
+            try:
+                with os.scandir(cur_dir) as it:
+                    entries = sorted(it, key=lambda e: e.name)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            except OSError as exc:
+                loc = "/".join(rel_parts) or "."
+                raise InstructionLeak(
+                    f"isolation: cannot scan record directory {loc}: {exc}"
+                ) from exc
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                child_path = cur_dir / entry.name
+                child_rel = (*rel_parts, entry.name)
+                try:
+                    st = os.lstat(child_path)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise InstructionLeak(
+                        f"isolation: cannot inspect record path {'/'.join(child_rel)}: {exc}"
+                    ) from exc
+                if _is_reparse_or_symlink(child_path, st):
+                    raise InstructionLeak(
+                        f"isolation: record path traverses symlinked directory: {'/'.join(child_rel)}"
+                    )
+                if stat.S_ISDIR(st.st_mode):
+                    _walk(child_path, child_rel, idx)
+            return
+
+        if not glob.has_magic(seg):
+            child_path = cur_dir / seg
+            child_rel = (*rel_parts, seg)
+            try:
+                st = os.lstat(child_path)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            except OSError as exc:
+                raise InstructionLeak(
+                    f"isolation: cannot inspect record path {'/'.join(child_rel)}: {exc}"
+                ) from exc
+            if is_last:
+                results.append("/".join(child_rel))
+                return
+            if _is_reparse_or_symlink(child_path, st):
+                raise InstructionLeak(
+                    f"isolation: record path traverses symlinked directory: {'/'.join(child_rel)}"
+                )
+            if stat.S_ISDIR(st.st_mode):
+                _walk(child_path, child_rel, idx + 1)
+            return
+
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except (FileNotFoundError, NotADirectoryError):
+            return
+        except OSError as exc:
+            loc = "/".join(rel_parts) or "."
+            raise InstructionLeak(
+                f"isolation: cannot scan record directory {loc}: {exc}"
+            ) from exc
+        for entry in entries:
+            if entry.name.startswith(".") and not seg.startswith("."):
+                continue
+            if not fnmatch.fnmatch(entry.name, seg):
+                continue
+            child_path = cur_dir / entry.name
+            child_rel = (*rel_parts, entry.name)
+            try:
+                st = os.lstat(child_path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise InstructionLeak(
+                    f"isolation: cannot inspect record path {'/'.join(child_rel)}: {exc}"
+                ) from exc
+            if is_last:
+                results.append("/".join(child_rel))
+            else:
+                if _is_reparse_or_symlink(child_path, st):
+                    raise InstructionLeak(
+                        f"isolation: record path traverses symlinked directory: {'/'.join(child_rel)}"
+                    )
+                if stat.S_ISDIR(st.st_mode):
+                    _walk(child_path, child_rel, idx + 1)
+
+    _walk(home, (), 0)
+    return results
+
+
+def _resolve_record_set(iso: Isolation, session: str) -> tuple[tuple[str, Path], tuple[str, Path] | None]:
+    """Find exactly one primary logical record plus zero or one matching -wal sidecar."""
+    _inspect_home_dir(iso.home)
+    matched: set[str] = set()
+    for pattern in iso.records:
+        resolved = pattern.replace("{session}", session)
+        for rel in _match_record_pattern(iso.home, resolved):
+            matched.add(os.path.normpath(rel))
+    if not matched:
+        raise InstructionLeak(f"isolation: no session record found for {session}")
+
+    wals = sorted(r for r in matched if r.endswith("-wal"))
+    primaries = sorted(r for r in matched if not r.endswith("-wal"))
+
+    if not primaries:
+        raise InstructionLeak(
+            f"isolation: orphaned WAL file without primary record for {session}: {wals}"
+        )
+    if len(primaries) > 1:
+        raise InstructionLeak(
+            f"isolation: ambiguous session records for {session}: {primaries}"
+        )
+    primary_rel = primaries[0]
+    expected_wal = f"{primary_rel}-wal"
+    wal_entry: tuple[str, Path] | None = None
+    if wals:
+        if len(wals) != 1 or wals[0] != expected_wal:
+            raise InstructionLeak(
+                f"isolation: orphaned or unrelated WAL for {session}: {wals}"
+            )
+        wal_entry = (wals[0], _validate_record_path(iso.home, wals[0]))
+
+    primary_path = _validate_record_path(iso.home, primary_rel)
+    return (primary_rel, primary_path), wal_entry
+
+
+def _snapshot_records(iso: Isolation, requested_session: str | None) -> dict[str, _FileSnap]:
+    """Fail-closed pre-invocation metadata and bounded digest for existing candidate records."""
+    if not iso.records:
+        return {}
+    home_st = _inspect_home_dir(iso.home)
+    child_reject_group_write = _child_reject_group_write(home_st)
+    token = requested_session if requested_session is not None else "*"
+    snaps: dict[str, _FileSnap] = {}
+    for pattern in iso.records:
+        resolved = pattern.replace("{session}", token)
+        for rel in _match_record_pattern(iso.home, resolved):
+            norm_rel = os.path.normpath(rel)
+            if norm_rel in snaps:
+                continue
+            full = _validate_record_path(iso.home, norm_rel)
+            _, snap = _read_record_bounded(
+                full,
+                (),
+                session=requested_session or "*",
+                max_bytes=MAX_RECORD_BYTES,
+                reject_group_write=child_reject_group_write,
+            )
+            snaps[norm_rel] = snap
+    return snaps
+
+
+def _verify_turn_record(
+    iso: Isolation,
+    session: str | None,
+    *,
+    before_snapshot: Mapping[str, _FileSnap] | None = None,
+    is_resume: bool = False,
+    max_bytes: int = MAX_RECORD_BYTES,
+) -> None:
     if not iso.records:
         return
-    if session is None or not _SESSION_ID.match(session):
+    if not _valid_session_id(session):
         raise InstructionLeak("isolation: no usable session id to check the record")
-    paths = session_record_paths(iso, session)
-    if not paths:
-        raise InstructionLeak(f"isolation: no session record found for {session}")
-    for path in paths:
-        data = path.read_bytes()
-        hits = [m for m in iso.record_forbid if m.encode("utf-8") in data]
-        if hits:
-            raise InstructionLeak(
-                f"isolation: session {session} loaded host instructions "
-                f"(markers {hits} in {path.name}); reply discarded"
-            )
+    assert session is not None
+    home_st = _inspect_home_dir(iso.home)
+    child_reject_group_write = _child_reject_group_write(home_st)
+    (primary_rel, primary_path), wal_entry = _resolve_record_set(iso, session)
+
+    entries: list[tuple[str, Path]] = [(primary_rel, primary_path)]
+    if wal_entry is not None:
+        entries.append(wal_entry)
+
+    after_snaps: dict[str, _FileSnap] = {}
+    for rel, path in entries:
+        data, snap = _read_record_bounded(
+            path,
+            iso.record_forbid,
+            session=session,
+            max_bytes=max_bytes,
+            reject_group_write=child_reject_group_write,
+        )
+        if path.suffix.lower() == ".jsonl":
+            _inspect_jsonl_record(path, data, iso.record_forbid, session)
+        after_snaps[rel] = snap
+
+    if before_snapshot is not None:
+        if not is_resume:
+            before_inodes = {(s.dev, s.ino) for s in before_snapshot.values()}
+            for rel, snap in after_snaps.items():
+                if rel in before_snapshot:
+                    raise InstructionLeak(
+                        f"isolation: fresh session {session} claimed pre-existing record "
+                        f"{Path(rel).name}"
+                    )
+                if (snap.dev, snap.ino) in before_inodes:
+                    raise InstructionLeak(
+                        f"isolation: fresh session {session} reused pre-existing record inode "
+                        f"{Path(rel).name}"
+                    )
+        else:
+            updated = False
+            for rel, after in after_snaps.items():
+                before = before_snapshot.get(rel)
+                if before is None:
+                    # A newly created sidecar (e.g. -wal) must contain real data (> 0 bytes).
+                    if after.size > 0:
+                        updated = True
+                        break
+                elif after.size > 0 and (
+                    after.size != before.size or after.sha256 != before.sha256
+                ):
+                    updated = True
+                    break
+            if not updated:
+                raise InstructionLeak(
+                    f"isolation: session {session} record was not updated during resumed turn"
+                )
+
+
+def verify_session_record(iso: Isolation, session: str | None) -> None:
+    """The CLI's own record of this session must show no injected instructions."""
+    _verify_turn_record(iso, session, before_snapshot=None, is_resume=False)
 
 
 # --------------------------------------------------------------- invocation
@@ -660,7 +1492,7 @@ def _json_document(stdout: str) -> Any:
     try:
         return json.loads(stdout)
     except ValueError:
-        lines = [line for line in stdout.splitlines() if line.strip()]
+        lines = [line for line in _split_jsonl_lines(stdout) if line.strip(" \t\r")]
         if not lines:
             return None
         try:
@@ -669,16 +1501,56 @@ def _json_document(stdout: str) -> Any:
             return None
 
 
+def _json_document_strict(stdout: str) -> Any:
+    try:
+        return _loads_strict(stdout)
+    except json.JSONDecodeError:
+        lines = [line for line in _split_jsonl_lines(stdout) if line.strip(" \t\r")]
+        if not lines:
+            return None
+        try:
+            return _loads_strict(lines[-1].strip(" \t\r"))
+        except json.JSONDecodeError:
+            return None
+        except ValueError as exc:
+            raise InstructionLeak(
+                f"isolation: ambiguous or invalid JSON output: {exc}"
+            ) from exc
+    except ValueError as exc:
+        raise InstructionLeak(
+            f"isolation: ambiguous or invalid JSON output: {exc}"
+        ) from exc
+
+
 def _jsonl_events(stdout: str) -> list[dict]:
     events = []
-    for line in stdout.splitlines():
-        line = line.strip()
+    for line in _split_jsonl_lines(stdout):
+        line = line.strip(" \t\r")
         if not line.startswith("{"):
             continue
         try:
             event = json.loads(line)
         except ValueError:
             continue  # tolerate interleaved non-JSON lines
+        if isinstance(event, dict):
+            events.append(event)
+    return events
+
+
+def _jsonl_events_strict(stdout: str) -> list[dict]:
+    events = []
+    for line in _split_jsonl_lines(stdout):
+        line = line.strip(" \t\r")
+        if not line.startswith("{"):
+            continue
+        try:
+            event = _loads_strict(line)
+        except json.JSONDecodeError:
+            continue  # tolerate genuinely non-JSON interleaved lines
+        except ValueError as exc:
+            raise InstructionLeak(
+                f"isolation: ambiguous or invalid JSONL event: {exc}"
+            ) from exc
         if isinstance(event, dict):
             events.append(event)
     return events
@@ -721,15 +1593,54 @@ def _reported_error(profile: Profile, stdout: str) -> bool:
     return bool(chosen and _resolve(chosen[-1], profile.error_path))
 
 
+def _extract_session_strict(extraction: Extraction, stdout: str) -> str | None:
+    """Strictly extract a string session id; reject missing/null, non-strings, and conflicts."""
+    assert extraction.path is not None
+    if extraction.source == "stdout_json":
+        value = _resolve(_json_document_strict(stdout), extraction.path)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise InstructionLeak(
+                f"isolation: session id must be a string, got {type(value).__name__}"
+            )
+        return value
+    events = _matching(_jsonl_events_strict(stdout), extraction.match)
+    found: list[str] = []
+    for event in events:
+        value = _resolve(event, extraction.path)
+        if value is None:
+            raise InstructionLeak(
+                f"isolation: matching session event is missing {extraction.path}"
+            )
+        if not isinstance(value, str):
+            raise InstructionLeak(
+                f"isolation: session id must be a string, got {type(value).__name__}"
+            )
+        if not _valid_session_id(value):
+            raise InstructionLeak(
+                f"isolation: invalid session id reported by CLI: {value!r}"
+            )
+        found.append(value)
+    if not found:
+        return None
+    unique = sorted(set(found))
+    if len(unique) > 1:
+        raise InstructionLeak(
+            f"isolation: conflicting session ids reported by CLI: {unique}"
+        )
+    return found[0]
+
+
 def parse_output(
     profile: Profile, stdout: str, *, out_file_text: str | None
 ) -> tuple[str, str | None]:
     """The reply text and session id, from the fields the profile declares only."""
     if _reported_error(profile, stdout):
         detail = _extract(profile.result, stdout, last=True)
-        raise InvocationFailed(
-            f"{profile.name} reported an error: {str(detail)[:500]}"
-        )
+        classified = _classify_error_text(str(detail)) if detail is not None else None
+        summary = classified or "unclassified_error: CLI reported an error (details omitted)"
+        raise InvocationFailed(f"{profile.name} reported an error: {summary}")
     if profile.result.source == "out_file":
         text = out_file_text
     else:
@@ -739,8 +1650,12 @@ def parse_output(
         raise InvocationFailed(f"{profile.name} produced no reply.")
     session = None
     if profile.session.source != "none":
-        value = _extract(profile.session, stdout, last=False)
-        session = str(value) if value is not None else None
+        strict = profile.isolation is not None and bool(profile.isolation.records)
+        if strict:
+            session = _extract_session_strict(profile.session, stdout)
+        else:
+            value = _extract(profile.session, stdout, last=False)
+            session = str(value) if value is not None else None
     return text, session
 
 
@@ -836,11 +1751,17 @@ def run(
     killed before the interruption propagates.
     """
     workdir = Path(os.path.abspath(workdir))
+    record_isolated = profile.isolation is not None and bool(profile.isolation.records)
+    if record_isolated and session is not None and not _valid_session_id(session):
+        raise InstructionLeak(f"{profile.name}: invalid requested session id")
+    before_snapshot: dict[str, _FileSnap] | None = None
     if profile.isolation is not None:
         problems = isolation_problems(profile.isolation, workdir)
         if problems:
             more = f"; and {len(problems) - 5} more" if len(problems) > 5 else ""
             raise InstructionLeak(f"{profile.name}: " + "; ".join(problems[:5]) + more)
+        if record_isolated:
+            before_snapshot = _snapshot_records(profile.isolation, session)
     scratch = Path(tempfile.mkdtemp(prefix="quorumgit-adapter-"))
     out_file = scratch / "reply.txt" if profile.result.source == "out_file" else None
     argv = build_argv(profile, workdir=workdir, session=session, out_file=out_file)
@@ -883,17 +1804,37 @@ def run(
                                            for m in profile.session_lost_markers):
                 raise SessionLost(f"{profile.name}: session {session} no longer exists.")
             raise InvocationFailed(
-                f"{profile.name} exited {proc.returncode}: {_failure_detail(stderr, stdout)}"
+                f"{profile.name} exited {proc.returncode}: "
+                f"{_failure_detail(stderr, stdout, profile=profile)}"
             )
         out_text = None
         if out_file is not None and out_file.is_file():
             out_text = out_file.read_text(encoding="utf-8", errors="replace")
         text, new_session = parse_output(profile, stdout, out_file_text=out_text)
-        if profile.isolation is not None:
-            verify_session_record(profile.isolation, new_session or session)
+        if record_isolated:
+            assert profile.isolation is not None
+            if not _valid_session_id(new_session):
+                raise InstructionLeak(
+                    f"{profile.name}: isolation requires CLI to report a valid session id"
+                )
+            assert new_session is not None
+            if session is not None and new_session != session:
+                raise InstructionLeak(
+                    f"{profile.name}: resumed session {session!r} returned different "
+                    f"session id {new_session!r}"
+                )
+            _verify_turn_record(
+                profile.isolation,
+                new_session,
+                before_snapshot=before_snapshot,
+                is_resume=(session is not None),
+            )
+            effective_session: str | None = new_session
+        else:
+            effective_session = new_session or session
         return AdapterResult(
             text=text,
-            native_session=new_session or session,
+            native_session=effective_session,
             returncode=proc.returncode,
             seconds=round(time.monotonic() - started, 3),
             stdout=stdout,
@@ -902,18 +1843,185 @@ def run(
         shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _failure_detail(stderr: str, stdout: str) -> str:
-    """The end of what a failed program said: stderr, else stdout.
+_MAX_ERROR_JSON_SCAN_CHARS = 1_048_576
+_MAX_ERROR_TEXT_SCAN_CHARS = 16_384
 
-    Some CLIs in JSON output mode report errors (an exhausted usage limit, a
-    refused login) on stdout and leave stderr empty; dropping stdout then
-    leaves an alert with no cause at all.
+_FAILURE_CLASSES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "usage_limit",
+        "quota exhausted or usage limit reached",
+        re.compile(
+            r"\b(?:usage\s+limit|weekly\s+limit|daily\s+limit|monthly\s+limit|"
+            r"plan\s+limit|spending\s+limit|quota\s+(?:exhausted|exceeded|limit)|"
+            r"out\s+of\s+(?:quota|credits)|credit\s+balance|hit\s+your\s+limit|"
+            r"limit\s+reached)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "rate_limited",
+        "rate limit exceeded",
+        re.compile(
+            r"\b(?:rate\s*[- ]?limit(?:ed|s)?|too\s+many\s+requests|"
+            r"(?:http|status)\s*:?\s*429)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "auth_failed",
+        "authentication or login failed",
+        re.compile(
+            r"\b(?:not\s+logged\s+in|login\s+required|sign\s+in\s+required|"
+            r"please\s+sign\s+in|unauthorized|authentication\s+failed|"
+            r"invalid\s+(?:api[\s_-]?key|token|credentials?)|token\s+expired|"
+            r"oauth\s+(?:error|failed|expired)|(?:http|status)\s*:?\s*401)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "permission_denied",
+        "permission or access denied",
+        re.compile(
+            r"\b(?:permission\s+denied|access\s+denied|forbidden|"
+            r"not\s+authorized|(?:http|status)\s*:?\s*403)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "model_unavailable",
+        "model or upstream service unavailable",
+        re.compile(
+            r"\b(?:overloaded|service\s+unavailable|temporarily\s+unavailable|"
+            r"model\s+not\s+found|bad\s+gateway|(?:http|status)\s*:?\s*(?:502|503|529))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "network_error",
+        "network or upstream connection failed",
+        re.compile(
+            r"\b(?:connection\s+(?:refused|reset|closed|timed\s+out)|"
+            r"network\s+error|dns\s+(?:error|failed)|enotfound|econnrefused|"
+            r"econnreset|etimedout|timed\s+out|timeout)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "invalid_request",
+        "invalid CLI request or arguments",
+        re.compile(
+            r"\b(?:invalid\s+request|unknown\s+(?:option|flag)|"
+            r"unrecognized\s+arguments?|context\s+(?:length|window)|"
+            r"prompt\s+is\s+too\s+long|(?:http|status)\s*:?\s*400)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+def _classify_error_text(text: str) -> str | None:
+    """Map diagnostic text to a fixed, allowlisted classification summary.
+
+    Never echoes arbitrary CLI text into the returned string so prompts,
+    replies, credentials, or account identifiers cannot leak into persistent
+    alerts, audit records, or logs.
+    """
+    if not text:
+        return None
+    sample = (
+        text
+        if len(text) <= _MAX_ERROR_TEXT_SCAN_CHARS
+        else text[: _MAX_ERROR_TEXT_SCAN_CHARS // 2]
+        + "\n"
+        + text[-(_MAX_ERROR_TEXT_SCAN_CHARS // 2) :]
+    )
+    for code, summary, pattern in _FAILURE_CLASSES:
+        if pattern.search(sample):
+            return f"{code}: {summary}"
+    return None
+
+
+def _extract_structured_error_texts(
+    stdout: str, profile: Profile | None = None
+) -> tuple[bool, list[str]]:
+    """Extract candidate strings strictly from recognized error fields in JSON/JSONL stdout."""
+    trimmed = stdout.strip()
+    if not trimmed:
+        return False, []
+    if len(trimmed) > _MAX_ERROR_JSON_SCAN_CHARS:
+        return trimmed.startswith("{"), []
+    if profile is not None and profile.result.source == "stdout_jsonl":
+        docs = _jsonl_events(trimmed)
+    else:
+        single = _json_document(trimmed)
+        if isinstance(single, dict):
+            docs = [single]
+        else:
+            docs = _jsonl_events(trimmed)
+    if not docs:
+        return False, []
+
+    candidates: list[str] = []
+    for obj in docs:
+        err_val = obj.get("error")
+        has_err_field = err_val not in (None, False, "", {}, [])
+        is_error_obj = (
+            bool(obj.get("is_error"))
+            or obj.get("type") == "error"
+            or has_err_field
+            or (
+                profile is not None
+                and bool(profile.error_path)
+                and bool(_resolve(obj, profile.error_path))
+            )
+        )
+        if isinstance(err_val, str):
+            candidates.append(err_val)
+        elif isinstance(err_val, dict):
+            for field in ("message", "type", "code", "reason"):
+                val = err_val.get(field)
+                if isinstance(val, str):
+                    candidates.append(val)
+        if is_error_obj:
+            for field in ("result", "message", "subtype"):
+                val = obj.get(field)
+                if isinstance(val, str):
+                    candidates.append(val)
+            if profile is not None and profile.result.path:
+                val = _resolve(obj, profile.result.path)
+                if isinstance(val, str):
+                    candidates.append(val)
+    return True, candidates
+
+
+def _failure_detail(stderr: str, stdout: str, *, profile: Profile | None = None) -> str:
+    """Sanitized failure summary for a non-zero exit using allowlisted classifications only.
+
+    Some CLIs in JSON output mode report errors (such as an exhausted usage
+    limit or refused login) on stdout with an empty stderr. Raw stderr and raw
+    stdout are never copied into the exception: only allowlisted classifications
+    with fixed summaries are returned so prompts, replies, session IDs, and
+    credentials cannot leak into delivery rows, audit records, alerts, or logs.
     """
     if stderr.strip():
-        return stderr.strip()[-500:]
+        classified = _classify_error_text(stderr)
+        if classified is not None:
+            return classified
+        return "unclassified_error: CLI exited with error (stderr omitted)"
     if stdout.strip():
-        return "(stdout) " + stdout.strip()[-500:]
-    return "(no output)"
+        is_json, candidates = _extract_structured_error_texts(stdout, profile)
+        if is_json:
+            for candidate in candidates:
+                classified = _classify_error_text(candidate)
+                if classified is not None:
+                    return classified
+            if candidates:
+                return "unclassified_error: CLI reported an error (stdout omitted)"
+            return "unclassified_error: CLI exited with error (stdout omitted)"
+        classified = _classify_error_text(stdout)
+        if classified is not None:
+            return classified
+        return "unclassified_error: CLI exited with error (stdout omitted)"
+    return "no_output: CLI exited without diagnostic output"
 
 
 PROBE_PROMPT = "Reply with exactly the word OK and nothing else."

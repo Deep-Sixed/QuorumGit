@@ -83,8 +83,11 @@ ignore = ["skills/.system"]
 records = ["sessions/*/*/*/rollout-*-{session}.jsonl"]
 # Codex 0.177.4 writes loaded instructions into the rollout as a user message
 # "# AGENTS.md instructions" + "<INSTRUCTIONS>" and as world state
-# "agents_md":{"text":...}; a clean session has only "agents_md":{}. The
-# markers are matched against the raw JSONL, so none may contain a newline.
+# "agents_md":{"text":...}; a clean session has only "agents_md":{}.
+# For .jsonl records QuorumGit scans both bounded raw UTF-8 bytes and decoded
+# JSONL strings/agents_md fields (immune to whitespace or JSON escaping);
+# markers must not contain newlines. Prompts quoting a marker text may trigger
+# conservative rejection.
 record_forbid = [
     "# AGENTS.md instructions",
     "<INSTRUCTIONS>",
