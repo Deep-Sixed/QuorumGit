@@ -167,6 +167,11 @@ def test_shipped_profiles_effective_env_and_arg_parity(tmp_path):
             lambda _, r=replacement: r,
             path.read_text(encoding="utf-8"),
         )
+        text = re.sub(
+            r'(?m)^version_command = \["[^"]*"',
+            lambda _: f"version_command = ['{sys.executable}'",
+            text,
+        )
         if os.name != "posix":
             text = text.replace("/home/USER", tmp_path.as_posix())
         prof = adapters.parse_profile(stem, text)
