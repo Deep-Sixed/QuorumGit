@@ -35,9 +35,11 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import os
 import platform
 import re
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -559,10 +561,9 @@ def cli_version(
                 "(stream held open by descendant)"
             )
             return _unavailable()
-        if adapters._POSIX:
-            import os as _os
+        if sys.platform != "win32":
             try:
-                _os.killpg(proc.pid, 0)
+                os.killpg(proc.pid, 0)
             except (ProcessLookupError, PermissionError):
                 pass
             else:
