@@ -16,6 +16,13 @@ Reads the prompt from stdin and answers according to MODE:
   hang        sleeps far beyond any test timeout
   spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
   env         replies with which FAKE_* environment variables are present
+  usage       replies OK with token counters, the way CLIs report usage: per
+              turn in "usage" and per session (running totals) under
+              "by_model.<model>". The turn number is the number of lines in
+              the session record ($FAKE_RECORD_DIR is required). The model is
+              $FAKE_MODEL (default model-a), or $FAKE_MODEL_LATER after turn 1;
+              $FAKE_USAGE_BAD makes the per-session totals wrong. It also
+              appends the per-turn counts to the record as a "usage" line
 
 With $FAKE_RECORD_DIR set, every mode first appends $FAKE_RECORD_TEXT (default
 "clean record") to $FAKE_RECORD_DIR/rollout-<session>.jsonl, the way a CLI
@@ -59,6 +66,8 @@ def main() -> int:
     args = parser.parse_args()
     prompt = sys.stdin.read()
     session = args.resume or "session-new-1"
+    if args.mode == "usage" and not args.resume:
+        session = f"session-{os.getpid()}-{time.time_ns()}"  # new each time, like a CLI
     reported_session: object = session
     if os.environ.get("FAKE_NO_SESSION") == "1":
         reported_session = None
@@ -66,7 +75,6 @@ def main() -> int:
         reported_session = json.loads(os.environ["FAKE_REPORT_SESSION_JSON"])
     elif "FAKE_REPORT_SESSION" in os.environ:
         reported_session = os.environ["FAKE_REPORT_SESSION"]
-
     record_dir = os.environ.get("FAKE_RECORD_DIR")
     if record_dir and os.environ.get("FAKE_SKIP_RECORD") != "1":
         # Like a CLI writing its own session record under its home directory.
@@ -163,6 +171,26 @@ def main() -> int:
         present = sorted(k for k in os.environ if k.startswith("FAKE_"))
         print(json.dumps({"result": "env: " + ",".join(present) + "\nSTATUS: CONTINUE",
                           "session_id": session}))
+    elif args.mode == "usage":
+        assert record_dir
+        record = os.path.join(record_dir, f"rollout-{session}.jsonl")
+        with open(record, encoding="utf-8") as fh:
+            turn = sum(1 for line in fh if not line.startswith('{"type": "usage"'))
+        model = os.environ.get("FAKE_MODEL", "model-a")
+        if turn > 1:
+            model = os.environ.get("FAKE_MODEL_LATER", model)
+
+        def counted(n: int) -> dict:
+            return {"in": 100 + n, "out": 2, "cache_read": 50 * n}
+
+        totals = {k: sum(counted(n)[k] for n in range(1, turn + 1)) for k in counted(1)}
+        if os.environ.get("FAKE_USAGE_BAD"):
+            totals = counted(turn)
+        with open(record, "a", encoding="utf-8") as fh:  # the per-turn counts again
+            fh.write(json.dumps({"type": "usage", "usage": counted(turn)}) + "\n")
+        print(json.dumps({"result": "OK", "session_id": session, "is_error": False,
+                          "usage": counted(turn),
+                          "by_model": {model: {**totals, "name": model}}}))
     else:
         print(f"unknown mode {args.mode}", file=sys.stderr)
         return 2

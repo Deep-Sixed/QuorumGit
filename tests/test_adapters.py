@@ -336,6 +336,9 @@ def test_documented_example_profiles_are_valid(path, tmp_path):
     replacement = f"executable = '{sys.executable}'"
     text = re.sub(r"(?m)^executable = .*$", lambda _: replacement,  # literal: no escapes
                   path.read_text(encoding="utf-8"))
+    # So is the program that reports the CLI version.
+    text = re.sub(r'(?m)^version_command = \["[^"]*"',
+                  lambda _: f"version_command = ['{sys.executable}'", text)
     if os.name != "posix":
         # Isolation homes are POSIX placeholders too.
         text = text.replace("/home/USER", tmp_path.as_posix())
@@ -345,6 +348,11 @@ def test_documented_example_profiles_are_valid(path, tmp_path):
     assert profile.env_unset, "examples must drop provider API keys"
     # Every example runs in its own home and checks its session record.
     assert profile.isolation is not None and profile.isolation.records
+    # Every example says where its CLI reports its version and token counters,
+    # both per turn and per session, so the counter semantics can be verified.
+    observe = profile.observe
+    assert observe is not None and observe.version_command
+    assert observe.turn_tokens is not None and observe.session_tokens is not None
 
 
 def test_cli_adapter_list_and_check(cfg):
@@ -1844,6 +1852,11 @@ def test_pr51_claude_example_profile_unsets_conflicting_env_vars_and_keeps_oauth
         r"(?m)^executable = .*$",
         lambda _: replacement,
         path.read_text(encoding="utf-8"),
+    )
+    text = re.sub(
+        r'(?m)^version_command = \["[^"]*"',
+        lambda _: f"version_command = ['{sys.executable}'",
+        text,
     )
     if os.name != "posix":
         text = text.replace("/home/USER", tmp_path.as_posix())

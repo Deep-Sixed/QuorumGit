@@ -167,6 +167,11 @@ def test_shipped_profiles_effective_env_and_arg_parity(tmp_path):
             lambda _, r=replacement: r,
             path.read_text(encoding="utf-8"),
         )
+        text = re.sub(
+            r'(?m)^version_command = \["[^"]*"',
+            lambda _: f"version_command = ['{sys.executable}'",
+            text,
+        )
         if os.name != "posix":
             text = text.replace("/home/USER", tmp_path.as_posix())
         prof = adapters.parse_profile(stem, text)
@@ -282,3 +287,34 @@ def test_bridge_rejects_bare_cr_as_jsonl_boundary_and_accepts_crlf(tmp_path):
     crlf = _run_bridge(fake_crlf, [])
     assert crlf.returncode == 0, crlf.stderr
     assert json.loads(crlf.stdout) == {"response": "ok", "conversation_id": "c1"}
+
+
+def test_52_c6_bridge_sanitizes_malformed_step_and_result_usage(tmp_path):
+    # Negative or boolean step usage invalidates that counter rather than summing corrupt values.
+    fake_neg_bool = _make_fake_agy(
+        tmp_path,
+        """
+print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "usage": {"input_tokens": 7, "output_tokens": 3, "cache_read_tokens": 2}}}))
+print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "usage": {"input_tokens": -2, "output_tokens": True, "cache_read_tokens": 4}}}))
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok", "conversation_id": "c1", "usage": {"input_tokens": 5, "output_tokens": -1, "cache_read_tokens": 10**100}}}))
+""",
+    )
+    res = _run_bridge(fake_neg_bool, [])
+    assert res.returncode == 0, res.stderr
+    out = json.loads(res.stdout)
+    assert out["turn_usage"] == {"cache_read_tokens": 6}
+    assert out["usage"] == {"input_tokens": 5}
+
+    # Non-dict truthy step usage must not crash an ordinary turn with AttributeError.
+    fake_list = _make_fake_agy(
+        tmp_path,
+        """
+print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "usage": {"input_tokens": 7}}}))
+print(json.dumps({"event": "step_update", "step_update": {"state": "DONE", "usage": ["not-a-dict"]}}))
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok", "conversation_id": "c1"}}))
+""",
+    )
+    res2 = _run_bridge(fake_list, [])
+    assert res2.returncode == 0, res2.stderr
+    out2 = json.loads(res2.stdout)
+    assert out2 == {"response": "ok", "conversation_id": "c1"}

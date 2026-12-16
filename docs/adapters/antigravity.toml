@@ -83,3 +83,29 @@ records = [
 # Matched as raw UTF-8 bytes against .db and optional associated .db-wal
 # (best-effort; see header note on SQLite limitations).
 record_forbid = ["user_global"]
+
+# What the CLI reports about each turn, for `quorumgit adapter capabilities`
+# (verified on 1.5.30, 2026-12-14). The bridge passes on the result's usage
+# (running totals for the conversation) and the sum of this invocation's
+# step usages. Neither the output nor the conversation record (SQLite, not
+# JSON lines) shows which model ran or at what effort, so both are
+# unavailable. In print mode the CLI lists its tools to the model and runs in
+# permission mode request-review; tool confinement is separate (AC-M2).
+# Keep version_command synchronized with the agy binary path if installed elsewhere;
+# it runs directly (no shell) with [env].unset/[env].set applied to the ambient env.
+[observe]
+version_command = ["/home/USER/.local/bin/agy", "--version"]
+
+[observe.tokens.turn]
+source = "stdout_json"
+input_includes_cache_read = false
+input = "$.turn_usage.input_tokens"
+output = "$.turn_usage.output_tokens"
+cache_read = "$.turn_usage.cache_read_tokens"
+
+[observe.tokens.session]
+source = "stdout_json"
+input_includes_cache_read = false
+input = "$.usage.input_tokens"
+output = "$.usage.output_tokens"
+cache_read = "$.usage.cache_read_tokens"
