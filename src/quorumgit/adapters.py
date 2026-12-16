@@ -1880,15 +1880,24 @@ def run(
                 is_resume=(session is not None),
             )
             effective_session: str | None = new_session
+            reported_session: str | None = new_session
         else:
             effective_session = new_session or session
+            raw_reported = (
+                _extract(profile.session, stdout, last=False)
+                if profile.session.source != "none"
+                else None
+            )
+            reported_session = (
+                raw_reported if isinstance(raw_reported, str) and raw_reported else None
+            )
         return AdapterResult(
             text=text,
             native_session=effective_session,
             returncode=proc.returncode,
             seconds=round(time.monotonic() - started, 3),
             stdout=stdout,
-            reported_session=new_session,
+            reported_session=reported_session,
             validated_records=validated_records,
         )
     finally:

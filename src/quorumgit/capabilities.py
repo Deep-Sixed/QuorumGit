@@ -203,7 +203,13 @@ class _Sources:
                         f"record source requires UTF-8 JSONL; skipping {Path(rel).name}"
                     )
                     continue
-                if self._previous_records is not None and rel in self._previous_records:
+                if self._previous_records is not None:
+                    if rel not in self._previous_records:
+                        self._note(
+                            f"session record path changed to {Path(rel).name}; "
+                            "skipping unisolated record events"
+                        )
+                        continue
                     prev = self._previous_records[rel]
                     if data.startswith(prev):
                         data = data[len(prev):]
@@ -279,11 +285,17 @@ def _valid_token_int(value: Any) -> bool:
     )
 
 
-def _counter_values(sources: _Sources, where: Counters, notes: list[str],
-                    label: str) -> dict[str, Value]:
+def _counter_values(
+    sources: _Sources,
+    where: Counters,
+    notes: list[str],
+    label: str,
+    invalid: list[str] | None = None,
+) -> dict[str, Value]:
     out: dict[str, Value] = {}
     for name in adapters.TOKEN_FIELDS:
         path = where.fields.get(name)
+        notes_before = len(notes)
         value = (
             sources.lookup(
                 where.source,
@@ -300,12 +312,17 @@ def _counter_values(sources: _Sources, where: Counters, notes: list[str],
         else:
             if value is not None:
                 if isinstance(value, int) and not isinstance(value, bool) and value > MAX_TOKEN_COUNT:
-                    notes.append(
+                    msg = (
                         f"{label}.{name}: {path} exceeds maximum token count "
                         f"({MAX_TOKEN_COUNT})"
                     )
                 else:
-                    notes.append(f"{label}.{name}: {path} is not a token count")
+                    msg = f"{label}.{name}: {path} is not a token count"
+                notes.append(msg)
+                if invalid is not None:
+                    invalid.append(msg)
+            elif len(notes) > notes_before and invalid is not None:
+                invalid.extend(notes[notes_before:])
             out[name] = _unavailable()
     return out
 
@@ -517,8 +534,11 @@ def cli_version(
         )
         t_out.start()
         t_err.start()
+        deadline = time.monotonic() + timeout
         try:
-            returncode = proc.wait(timeout=timeout)
+            returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            t_out.join(timeout=max(0.0, deadline - time.monotonic()))
+            t_err.join(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             adapters.kill_group(proc)
             t_out.join(timeout=2)
@@ -530,8 +550,23 @@ def cli_version(
             t_out.join(timeout=2)
             t_err.join(timeout=2)
             raise
-        t_out.join(timeout=2)
-        t_err.join(timeout=2)
+        if t_out.is_alive() or t_err.is_alive():
+            adapters.kill_group(proc)
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            _note(
+                f"cli_version: version_command timed out after {timeout}s "
+                "(stream held open by descendant)"
+            )
+            return _unavailable()
+        if adapters._POSIX:
+            import os as _os
+            try:
+                _os.killpg(proc.pid, 0)
+            except (ProcessLookupError, PermissionError):
+                pass
+            else:
+                adapters.kill_group(proc)
     finally:
         if temp_cwd is not None:
             import shutil
@@ -599,6 +634,7 @@ def probe_capabilities(
     models: list[Value] = []
     efforts: list[Value] = []
     tokens: dict[str, list[dict[str, Value]]] = {"turn": [], "session": []}
+    invalid_counters: list[str] = []
     seen_records: dict[str, bytes] = {}
 
     def observe_turn(result: adapters.AdapterResult) -> None:
@@ -621,7 +657,14 @@ def probe_capabilities(
                             ("session", observe.session_tokens)):
             if where is not None:
                 tokens[kind].append(
-                    _counter_values(sources, where, notes, f"turn {n} tokens.{kind}"))
+                    _counter_values(
+                        sources,
+                        where,
+                        notes,
+                        f"turn {n} tokens.{kind}",
+                        invalid=invalid_counters,
+                    )
+                )
         if result.validated_records:
             for rel, data in result.validated_records:
                 seen_records[rel] = data
@@ -659,9 +702,11 @@ def probe_capabilities(
     resets = _resets(tokens["session"])
     if resets and not any("per-session counters went down" in p for p in counter_problems):
         problems.append("per-session counters went down: " + ", ".join(resets))
-    if not same_id or resets:
+    if invalid_counters:
+        problems.extend(invalid_counters)
+    if not same_id or resets or invalid_counters:
         verified = False
-    semantics_broken = bool(counter_problems) or bool(resets)
+    semantics_broken = bool(counter_problems) or bool(resets) or bool(invalid_counters)
     counters: dict[str, Any] = {}
     for kind, where in (("turn", observe.turn_tokens), ("session", observe.session_tokens)):
         if where is None:

@@ -520,12 +520,27 @@ def test_52_c7_c10_version_command_kills_descendants_and_strictly_parses(tmp_pat
     assert any("timed out" in n for n in notes)
     if pidfile.is_file() and os.name == "posix":
         gc_pid = int(pidfile.read_text(encoding="utf-8").strip())
+
+        def _pid_alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            stat_path = Path(f"/proc/{pid}/stat")
+            if stat_path.is_file():
+                try:
+                    raw = stat_path.read_text(encoding="utf-8", errors="replace")
+                    after_comm = raw.rsplit(")", 1)[-1].lstrip()
+                    if after_comm and after_comm[0] in ("Z", "X"):
+                        return False
+                except OSError:
+                    return False
+            return True
+
         # Give OS a brief moment to reap the killed process group.
         import time as _time
         for _ in range(20):
-            try:
-                os.kill(gc_pid, 0)
-            except ProcessLookupError:
+            if not _pid_alive(gc_pid):
                 break
             _time.sleep(0.05)
         else:
@@ -617,3 +632,128 @@ def test_52_c9_c11_p4_cache_inclusion_redaction_and_equal_wildcard_ambiguity(cfg
     vals = capabilities._counter_values(sources, prof_wc.observe.session_tokens, notes, "t1")
     assert vals["input"] == {"status": "unavailable", "value": None}
     assert any("ambiguous (2 matches)" in n for n in notes)
+
+
+def test_52_w3r2_renamed_record_mixed_oversized_descendant_pipe_and_session_coercion(
+    cfg, home, tmp_path
+):
+    # 1. Renamed session record between turn 1 and turn 2 must NOT replay turn-1 counts (52-C-5).
+    rename_cli = tmp_path / "rename_cli.py"
+    rename_cli.write_text(
+        "import json, os, sys\n"
+        "_ = sys.stdin.read()\n"
+        "rec_dir = os.environ['REC_DIR']\n"
+        "os.makedirs(rec_dir, exist_ok=True)\n"
+        "if '--resume' not in sys.argv:\n"
+        "    with open(os.path.join(rec_dir, 'a-s1.jsonl'), 'w', encoding='utf-8') as fh:\n"
+        "        fh.write(json.dumps({'type': 'usage', 'in': 2}) + '\\n')\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': 's1', 'sess_in': 2}))\n"
+        "else:\n"
+        "    os.replace(os.path.join(rec_dir, 'a-s1.jsonl'), os.path.join(rec_dir, 'b-s1.jsonl'))\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': 's1', 'sess_in': 4}))\n",
+        encoding="utf-8",
+    )
+    rec_home = tmp_path / "rename-home"
+    rec_home.mkdir()
+    if os.name == "posix":
+        os.chmod(rec_home, 0o700)
+    prof_ren = _install(cfg, (
+        f"executable = '{sys.executable}'\n"
+        f"new_session_args = ['{rename_cli}']\n"
+        f"resume_args = ['{rename_cli}', '--resume', '{{session}}']\n"
+        "timeout_seconds = 15\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[session]\nsource = 'stdout_json'\npath = '$.session_id'\n"
+        f"[env]\nset = {{ REC_HOME = '{rec_home}', REC_DIR = '{rec_home / 'sessions'}' }}\n"
+        f"[isolation]\nhome = '{rec_home}'\nforbid = ['AGENTS.md']\n"
+        "records = ['sessions/*-{session}.jsonl']\nrecord_forbid = ['user_global']\n"
+        "[observe.tokens.turn]\nsource = 'record'\nmatch = { type = 'usage' }\ninput = '$.in'\n"
+        "[observe.tokens.session]\nsource = 'stdout_json'\ninput = '$.sess_in'\n"
+    ), name="rename-rec")
+    snap_ren = capabilities.probe_capabilities(prof_ren, cfg.data_dir / "probe-rename")
+    assert snap_ren["tokens"]["turn"]["turns"][1]["input"] == {"status": "unavailable", "value": None}
+    assert snap_ren["tokens"]["turn"]["semantics_verified"] is False
+    assert any("path changed" in n for n in snap_ren["notes"])
+
+    # 2. Mixed valid output + oversized input must invalidate verification (52-C-4 / 52-P-5).
+    mixed_cli = tmp_path / "mixed_cli.py"
+    mixed_cli.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "if '--resume' not in sys.argv:\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': 'm1', "
+        "'t_in': 2**63, 's_in': 2**63, 't_out': 5, 's_out': 5}))\n"
+        "else:\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': 'm1', "
+        "'t_in': 10**100, 's_in': 10**100, 't_out': 5, 's_out': 10}))\n",
+        encoding="utf-8",
+    )
+    prof_mix = _install(cfg, (
+        f"executable = '{sys.executable}'\n"
+        f"new_session_args = ['{mixed_cli}']\n"
+        f"resume_args = ['{mixed_cli}', '--resume', '{{session}}']\n"
+        "timeout_seconds = 15\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[session]\nsource = 'stdout_json'\npath = '$.session_id'\n"
+        "[observe.tokens.turn]\nsource = 'stdout_json'\ninput = '$.t_in'\noutput = '$.t_out'\n"
+        "[observe.tokens.session]\nsource = 'stdout_json'\ninput = '$.s_in'\noutput = '$.s_out'\n"
+    ), name="mixed-huge")
+    snap_mix = capabilities.probe_capabilities(prof_mix, cfg.data_dir / "probe-mixed")
+    for counter in snap_mix["tokens"].values():
+        assert counter["semantics_verified"] is False
+        assert counter["semantics"] == "unknown"
+    assert any("exceeds maximum token count" in p for p in snap_mix["problems"])
+
+    # 3. Parent exits while descendant holds stdout pipe open: single deadline + no stderr fallback (52-C-7/10).
+    marker = tmp_path / "descendant-survived.marker"
+    pipe_script = tmp_path / "pipe_holder.py"
+    child_code = f'import pathlib, time; time.sleep(2.5); pathlib.Path({json.dumps(str(marker))}).write_text("alive")'
+    pipe_script.write_text(
+        "import subprocess, sys\n"
+        "print('real 1.2', flush=True)\n"
+        "print('warning 9.9', file=sys.stderr, flush=True)\n"
+        f"subprocess.Popen([sys.executable, '-c', {child_code!r}], stderr=subprocess.DEVNULL)\n",
+        encoding="utf-8",
+    )
+    prof_pipe = adapters.parse_profile("pipe-hold", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        f"[observe]\nversion_command = ['{sys.executable}', '{pipe_script}']\n"
+    ))
+    notes_pipe: list[str] = []
+    import time as _time
+    t0 = _time.monotonic()
+    v_pipe = capabilities.cli_version(prof_pipe, notes=notes_pipe, timeout=0.4)
+    elapsed = _time.monotonic() - t0
+    assert v_pipe == {"status": "unavailable", "value": None}
+    assert any("timed out" in n for n in notes_pipe)
+    assert elapsed < 1.8
+    _time.sleep(0.3)
+    assert not marker.exists()
+
+    # 4. Non-string session ID coercion ('True' vs JSON true) must fail continuity (52-C-1).
+    coerce_cli = tmp_path / "coerce_cli.py"
+    coerce_cli.write_text(
+        "import json, sys\n"
+        "_ = sys.stdin.read()\n"
+        "if '--resume' not in sys.argv:\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': 'True', 't_in': 5, 's_in': 5}))\n"
+        "else:\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': True, 't_in': 5, 's_in': 10}))\n",
+        encoding="utf-8",
+    )
+    prof_coerce = _install(cfg, (
+        f"executable = '{sys.executable}'\n"
+        f"new_session_args = ['{coerce_cli}']\n"
+        f"resume_args = ['{coerce_cli}', '--resume', '{{session}}']\n"
+        "timeout_seconds = 15\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[session]\nsource = 'stdout_json'\npath = '$.session_id'\n"
+        "[observe.tokens.turn]\nsource = 'stdout_json'\ninput = '$.t_in'\n"
+        "[observe.tokens.session]\nsource = 'stdout_json'\ninput = '$.s_in'\n"
+    ), name="coerce-sid")
+    snap_coerce = capabilities.probe_capabilities(prof_coerce, cfg.data_dir / "probe-coerce")
+    assert snap_coerce["session"]["resume_keeps_id"] is False
+    for counter in snap_coerce["tokens"].values():
+        assert counter["semantics_verified"] is False
+    assert any("resume did not report a session id" in p for p in snap_coerce["problems"])
