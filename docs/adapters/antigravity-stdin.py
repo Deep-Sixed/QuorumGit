@@ -28,6 +28,16 @@ _SESSION_ID = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_-]|\.(?!\.)){0,127}$")
 _SENTINEL_PREFIX = "antigravity-bridge: session_lost:"
 _SESSION_LOST_SENTINEL = f"{_SENTINEL_PREFIX} conversation not found"
 _MAX_JSON_DEPTH = 128
+# Authoritative OmniLink M1-A contract maximum (signed 64-bit integer).
+_MAX_TOKEN_COUNT = (1 << 63) - 1
+
+
+def _valid_token_count(value: Any) -> bool:
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and 0 <= value <= _MAX_TOKEN_COUNT
+    )
 
 
 def _split_lines(text: str) -> list[str]:
@@ -165,6 +175,8 @@ def main() -> int:
 
     results: list[dict] = []
     turn_usage: dict[str, int] = {}
+    invalid_turn_keys: set[str] = set()
+    turn_usage_corrupt = False
     for line_no, raw_line in enumerate(_split_lines(stdout_text), 1):
         stripped = raw_line.strip(" \t")
         if not stripped:
@@ -185,9 +197,24 @@ def main() -> int:
             results.append(payload)
         step = event.get("step_update") if event.get("event") == "step_update" else None
         if isinstance(step, dict) and step.get("state") == "DONE":
-            for key, value in (step.get("usage") or {}).items():
-                if isinstance(value, int) and not isinstance(value, bool):
-                    turn_usage[key] = turn_usage.get(key, 0) + value
+            raw_usage = step.get("usage")
+            if raw_usage is None:
+                continue
+            if not isinstance(raw_usage, dict):
+                turn_usage_corrupt = True
+                continue
+            for key, value in raw_usage.items():
+                if not isinstance(key, str):
+                    turn_usage_corrupt = True
+                    continue
+                if not _valid_token_count(value):
+                    invalid_turn_keys.add(key)
+                    continue
+                new_total = turn_usage.get(key, 0) + value
+                if new_total > _MAX_TOKEN_COUNT:
+                    invalid_turn_keys.add(key)
+                else:
+                    turn_usage[key] = new_total
 
     if len(results) != 1 or results[0].get("status") != "SUCCESS":
         _emit_error("antigravity-bridge: no single successful result")
@@ -208,10 +235,21 @@ def main() -> int:
         )
         return 1
     reply: dict[str, object] = {"response": response, "conversation_id": conversation_id}
-    if isinstance(result.get("usage"), dict):
-        reply["usage"] = result["usage"]
-    if turn_usage:
-        reply["turn_usage"] = turn_usage
+    raw_result_usage = result.get("usage")
+    if isinstance(raw_result_usage, dict):
+        clean_result_usage = {
+            k: v
+            for k, v in raw_result_usage.items()
+            if isinstance(k, str) and _valid_token_count(v)
+        }
+        if clean_result_usage:
+            reply["usage"] = clean_result_usage
+    if not turn_usage_corrupt:
+        clean_turn_usage = {
+            k: v for k, v in turn_usage.items() if k not in invalid_turn_keys
+        }
+        if clean_turn_usage:
+            reply["turn_usage"] = clean_turn_usage
     print(json.dumps(reply))
     return 0
 

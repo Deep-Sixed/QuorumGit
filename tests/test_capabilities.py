@@ -334,3 +334,286 @@ def test_cli_capabilities_command(cfg, home):
     failed = cli("adapter", "capabilities", "bad")
     assert failed.returncode == 1
     assert "PROBLEM: tokens.input" in failed.stdout
+
+
+# ------------------------------------------------ Wave 3 adjudicated fixes
+
+
+def test_52_c1_counter_verification_requires_proven_session_continuity(cfg, tmp_path):
+    """Missing or changed resume session ID must fail closed and block semantics_verified."""
+    script = tmp_path / "no_iso_cli.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "_ = sys.stdin.read()\n"
+        "mode = os.environ.get('TEST_SID_MODE', 'omit')\n"
+        "resuming = '--resume' in sys.argv\n"
+        "if not resuming:\n"
+        "    print(json.dumps({'result': 'OK', 'session_id': 'sid-1', 'turn_in': 5, 'sess_in': 5}))\n"
+        "else:\n"
+        "    payload = {'result': 'OK', 'turn_in': 5, 'sess_in': 10}\n"
+        "    if mode == 'change':\n"
+        "        payload['session_id'] = 'sid-2'\n"
+        "    print(json.dumps(payload))\n",
+        encoding="utf-8",
+    )
+    for mode, expected_msg in (
+        ("omit", "resume did not report a session id"),
+        ("change", "resume reported session sid-2, not sid-1"),
+    ):
+        text = (
+            f"executable = '{sys.executable}'\n"
+            f"new_session_args = ['{script}']\n"
+            f"resume_args = ['{script}', '--resume', '{{session}}']\n"
+            "timeout_seconds = 15\n"
+            "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+            "[session]\nsource = 'stdout_json'\npath = '$.session_id'\n"
+            f"[env]\nset = {{ TEST_SID_MODE = '{mode}' }}\n"
+            "[observe.tokens.turn]\nsource = 'stdout_json'\ninput = '$.turn_in'\n"
+            "[observe.tokens.session]\nsource = 'stdout_json'\ninput = '$.sess_in'\n"
+        )
+        profile = _install(cfg, text, name=f"cont-{mode}")
+        snap = capabilities.probe_capabilities(profile, cfg.data_dir / f"probe-{mode}")
+        assert snap["session"]["resume_keeps_id"] is False
+        assert any(expected_msg in p for p in snap["problems"])
+        for counter in snap["tokens"].values():
+            assert counter["semantics_verified"] is False
+
+
+def test_52_c2_record_observation_reuses_hardened_reader_and_rejects_symlinks_and_binary(tmp_path):
+    home = tmp_path / "iso-home"
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True)
+    if os.name == "posix":
+        os.chmod(home, 0o700)
+        os.chmod(sessions, 0o700)
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"type": "usage", "n": 42}\n', encoding="utf-8")
+    rec = sessions / "rollout-s1.jsonl"
+    rec.write_text('{"type": "usage", "n": 7}\n', encoding="utf-8")
+    if os.name == "posix":
+        os.chmod(rec, 0o600)
+
+    profile = adapters.parse_profile("sym", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[session]\nsource = 'stdout_json'\npath = '$.session_id'\n"
+        f"[env]\nset = {{ FAKE_HOME = '{home}' }}\n"
+        f"[isolation]\nhome = '{home}'\nforbid = ['AGENTS.md']\n"
+        "records = ['sessions/rollout-{session}.jsonl']\nrecord_forbid = ['user_global']\n"
+        "[observe.tokens.turn]\nsource = 'record'\nmatch = { type = 'usage' }\ninput = '$.n'\n"
+    ))
+    # Replace record with symlink to outside file; _Sources must fail closed.
+    rec.unlink()
+    rec.symlink_to(outside)
+    notes: list[str] = []
+    sources = capabilities._Sources(profile, "", "s1", notes=notes)
+    assert profile.observe is not None and profile.observe.turn_tokens is not None
+    vals = capabilities._counter_values(sources, profile.observe.turn_tokens, notes, "turn 1")
+    assert vals["input"] == {"status": "unavailable", "value": None}
+    assert any("symlink" in n for n in notes)
+
+    # Non-JSONL binary records passed into _Sources must be rejected with a note.
+    notes2: list[str] = []
+    sources_bin = capabilities._Sources(
+        profile, "", "s1", validated_records=(("sessions/conv.db", b"\xff\xfe{\"type\":\"usage\",\"n\":2}\n"),),
+        notes=notes2,
+    )
+    vals2 = capabilities._counter_values(sources_bin, profile.observe.turn_tokens, notes2, "turn 1")
+    assert vals2["input"] == {"status": "unavailable", "value": None}
+    assert any("requires UTF-8 JSONL" in n for n in notes2)
+
+
+def test_52_c3_counter_reset_invalidates_verification():
+    turns = [_tokens(5, None, None, None), _tokens(5, None, None, None)]
+    sessions = [_tokens(5, 8, None, None), _tokens(10, 2, None, None)]
+    verified, problems = capabilities.verify_counters(turns, sessions)
+    assert verified is False
+    assert any("per-session counters went down: output" in p for p in problems)
+
+
+def test_52_c4_oversized_token_integers_are_rejected():
+    huge = 10**100
+    over = capabilities.MAX_TOKEN_COUNT + 1
+    profile = adapters.parse_profile("huge", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[observe.tokens.turn]\nsource = 'stdout_json'\ninput = '$.in'\noutput = '$.out'\n"
+    ))
+    notes: list[str] = []
+    sources = capabilities._Sources(
+        profile, json.dumps({"in": huge, "out": capabilities.MAX_TOKEN_COUNT}), None
+    )
+    assert profile.observe is not None and profile.observe.turn_tokens is not None
+    vals = capabilities._counter_values(sources, profile.observe.turn_tokens, notes, "t1")
+    assert vals["input"] == {"status": "unavailable", "value": None}
+    assert vals["output"]["status"] == "observed"
+    assert vals["output"]["value"] == capabilities.MAX_TOKEN_COUNT
+    assert any("exceeds maximum token count" in n for n in notes)
+
+    # Direct verify_counters call must also reject out-of-range values.
+    ok, probs = capabilities.verify_counters(
+        [_tokens(over, None, None, None), _tokens(1, None, None, None)],
+        [_tokens(over, None, None, None), _tokens(over + 1, None, None, None)],
+    )
+    assert not ok and probs
+
+
+def test_52_c5_explicit_null_unicode_sep_and_turn_delta_slicing(tmp_path):
+    profile = adapters.parse_profile("strict", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[observe.tokens.turn]\nsource = 'stdout_jsonl'\ninput = '$.y'\n"
+    ))
+    assert profile.observe is not None and profile.observe.turn_tokens is not None
+
+    # Explicit null on the latest matching event must NOT fall back to an earlier value.
+    s_null = capabilities._Sources(profile, '{"y": 3}\n{"y": null}\n', None)
+    assert capabilities._counter_values(s_null, profile.observe.turn_tokens, [], "t")["input"] == {
+        "status": "unavailable", "value": None,
+    }
+
+    # Literal U+2028 inside a JSON string must not split JSONL framing.
+    s_u2028 = capabilities._Sources(profile, '{"y": 3}\n{"note": "a\u2028b", "y": 4}\n', None)
+    assert capabilities._counter_values(s_u2028, profile.observe.turn_tokens, [], "t")["input"]["value"] == 4
+
+    # Turn 2 delta slicing must ignore turn 1 lines when turn 2 appends no matching event.
+    t1_bytes = b'{"type":"usage","usage":{"in":10}}\n'
+    t2_bytes = t1_bytes + b'{"type":"other"}\n'
+    profile_rec = adapters.parse_profile("rec", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[session]\nsource = 'stdout_json'\npath = '$.session_id'\n"
+        f"[env]\nset = {{ H = '{tmp_path}' }}\n"
+        f"[isolation]\nhome = '{tmp_path}'\nforbid = ['AGENTS.md']\n"
+        "records = ['r-{session}.jsonl']\nrecord_forbid = ['x']\n"
+        "[observe.tokens.turn]\nsource = 'record'\nmatch = { type = 'usage' }\ninput = '$.usage.in'\n"
+    ))
+    assert profile_rec.observe is not None and profile_rec.observe.turn_tokens is not None
+    s_t2 = capabilities._Sources(
+        profile_rec, "", "s1",
+        validated_records=(("r-s1.jsonl", t2_bytes),),
+        previous_records={"r-s1.jsonl": t1_bytes},
+    )
+    assert capabilities._counter_values(s_t2, profile_rec.observe.turn_tokens, [], "t2")["input"] == {
+        "status": "unavailable", "value": None,
+    }
+
+
+def test_52_c7_c10_version_command_kills_descendants_and_strictly_parses(tmp_path):
+    pidfile = tmp_path / "grandchild.pid"
+    spawner = tmp_path / "slow_ver.py"
+    spawner.write_text(
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pidfile)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    prof_slow = adapters.parse_profile("slow", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        f"[observe]\nversion_command = ['{sys.executable}', '{spawner}']\n"
+    ))
+    notes: list[str] = []
+    val = capabilities.cli_version(prof_slow, notes=notes, timeout=0.6)
+    assert val == {"status": "unavailable", "value": None}
+    assert any("timed out" in n for n in notes)
+    if pidfile.is_file() and os.name == "posix":
+        gc_pid = int(pidfile.read_text(encoding="utf-8").strip())
+        # Give OS a brief moment to reap the killed process group.
+        import time as _time
+        for _ in range(20):
+            try:
+                os.kill(gc_pid, 0)
+            except ProcessLookupError:
+                break
+            _time.sleep(0.05)
+        else:
+            pytest.fail(f"version_command grandchild {gc_pid} survived timeout")
+
+    # Stderr warning must not pollute stdout version extraction.
+    prof_stderr = adapters.parse_profile("stderr-warn", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        f"[observe]\nversion_command = ['{sys.executable}', '-c', "
+        "'import sys; print(\"node 18.0 warning\", file=sys.stderr); print(\"tool 2.3.4\")']\n"
+    ))
+    assert capabilities.cli_version(prof_stderr)["value"] == "2.3.4"
+
+    # Non-UTF-8 and NUL control bytes in version output must be rejected.
+    for code in (
+        "import sys; sys.stdout.buffer.write(b'\\xff1.2.3\\n')",
+        "import sys; sys.stdout.buffer.write(b'1.2\\x003\\n')",
+        f"print('x' * {capabilities.MAX_VERSION_OUTPUT_BYTES + 100})",
+    ):
+        prof_bad = adapters.parse_profile("bad-ver", (
+            f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+            "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+            f"[observe]\nversion_command = ['{sys.executable}', '-c', {code!r}]\n"
+        ))
+        n_bad: list[str] = []
+        assert capabilities.cli_version(prof_bad, notes=n_bad) == {
+            "status": "unavailable", "value": None,
+        }
+        assert n_bad
+
+    # adapters.check validates observe.version_command executable.
+    missing_ver = str(tmp_path / "does-not-exist-cli")
+    prof_missing = adapters.parse_profile("miss-ver", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        f"[observe]\nversion_command = ['{missing_ver}', '--version']\n"
+    ))
+    assert any("version_command executable not found" in p for p in adapters.check(prof_missing))
+
+
+def test_52_c8_first_turn_mismatch_preserved_when_second_turn_unavailable():
+    problems: list[str] = []
+    notes: list[str] = []
+    obs = [
+        {"status": "observed", "value": "model-b", "method": "cli_report"},
+        {"status": "unavailable", "value": None},
+    ]
+    val, check = capabilities._compare("model-a", obs, "model", problems, notes)
+    assert check == "mismatch"
+    assert val == {"status": "unavailable", "value": None}
+    assert any("requested model-a, observed model-b" in p for p in problems)
+    assert any("incomplete observation" in n for n in notes)
+
+
+def test_52_c9_c11_p4_cache_inclusion_redaction_and_equal_wildcard_ambiguity(cfg, home):
+    observe = OBSERVE.replace(
+        '[observe.tokens.turn]\nsource = "stdout_json"\n',
+        '[observe.tokens.turn]\nsource = "stdout_json"\ninput_includes_cache_read = true\n',
+    ).replace(
+        '[observe.tokens.session]\nsource = "stdout_json"\n',
+        '[observe.tokens.session]\nsource = "stdout_json"\ninput_includes_cache_read = true\n',
+    )
+    profile = _install(cfg, _text(home, observe=observe), name="cache-flag")
+    snap_default = capabilities.probe_capabilities(profile, cfg.data_dir / "probe-redacted")
+    assert snap_default["tokens"]["turn"]["input_includes_cache_read"] is True
+    assert snap_default["tokens"]["session"]["input_includes_cache_read"] is True
+    # Provenance redacted by default (52-C-11 / 52-P-8).
+    assert snap_default["provenance"]["host"] is None
+    assert snap_default["provenance"]["executable"] == Path(sys.executable).name
+    assert snap_default["provenance"]["host_metadata_redacted"] is True
+
+    snap_full = capabilities.probe_capabilities(
+        profile, cfg.data_dir / "probe-full", include_host_metadata=True
+    )
+    assert snap_full["provenance"]["executable"] == sys.executable
+    assert snap_full["provenance"]["host_metadata_redacted"] is False
+
+    # Equal wildcard matches across two models must still be ambiguous for counters (52-P-4).
+    prof_wc = adapters.parse_profile("wc", (
+        f"executable = '{sys.executable}'\nnew_session_args = []\ntimeout_seconds = 5\n"
+        "[result]\nsource = 'stdout_json'\npath = '$.result'\n"
+        "[observe.tokens.session]\nsource = 'stdout_json'\ninput = '$.modelUsage.*.inputTokens'\n"
+    ))
+    stdout = json.dumps({"modelUsage": {"m1": {"inputTokens": 5}, "m2": {"inputTokens": 5}}})
+    notes: list[str] = []
+    sources = capabilities._Sources(prof_wc, stdout, None)
+    assert prof_wc.observe is not None and prof_wc.observe.session_tokens is not None
+    vals = capabilities._counter_values(sources, prof_wc.observe.session_tokens, notes, "t1")
+    assert vals["input"] == {"status": "unavailable", "value": None}
+    assert any("ambiguous (2 matches)" in n for n in notes)

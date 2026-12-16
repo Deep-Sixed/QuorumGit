@@ -50,7 +50,7 @@ Profile format::
     record_forbid = ["<user_instructions>"]      # what must never appear in that record
 
     [observe]                                    # optional: see capabilities.py
-    version_command = ["/abs/cli", "--version"]
+    version_command = ["/abs/cli", "--version"]  # trusted operator binary; runs with build_env()
     requested_model = "model-name"               # optional: what the args ask for
     requested_effort = "medium"                  # optional
     [observe.model]                              # also [observe.effort]
@@ -59,6 +59,7 @@ Profile format::
     match = { type = "context", "payload.kind" = "x" }   # event streams only
     [observe.tokens.turn]                        # counts for this turn only
     source = "stdout_json"                       # also [observe.tokens.session]:
+    input_includes_cache_read = false            # optional: whether input includes cache_read
     input = "$.usage.input"                      # running totals for the session
     output = "$.usage.output"                    # cache_read, cache_write too
 
@@ -66,6 +67,13 @@ Argument placeholders: ``{workdir}``, ``{session}`` (``resume_args`` only),
 and ``{out_file}`` (required somewhere in the arguments when
 ``result.source = "out_file"``). Any other ``{...}`` is an error. Arguments
 are passed as a list, never through a shell; the prompt goes to stdin.
+
+Version probe boundary: ``observe.version_command`` is an operator-controlled
+executable invoked directly (without a shell) in a controlled working directory
+with ``build_env(profile, base_env)`` (so ``[env].unset`` and ``[env].set`` are
+applied while unrelated ambient environment variables remain inherited, just as
+for adapter turns). It runs outside turn-specific session-record checks and its
+process group is terminated on timeout or interruption.
 
 Instruction isolation: a room carries its own instructions, so an agent must
 not also load instruction files from the host (a global ``AGENTS.md``, rules
@@ -237,6 +245,7 @@ class Counters:
     source: str
     fields: Mapping[str, str]
     match: Mapping[str, Any] = field(default_factory=dict)
+    input_includes_cache_read: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -275,6 +284,10 @@ class AdapterResult:
     returncode: int
     seconds: float
     stdout: str = field(default="", repr=False, compare=False)
+    reported_session: str | None = field(default=None, repr=False, compare=False)
+    validated_records: tuple[tuple[str, bytes], ...] = field(
+        default=(), repr=False, compare=False
+    )
 
 
 # ------------------------------------------------------------------ loading
@@ -612,15 +625,27 @@ def _observed(name: str, table: Any, key: str, isolation: Isolation | None) -> O
 
 
 def _counters(name: str, table: Any, key: str, isolation: Isolation | None) -> Counters:
-    if not isinstance(table, dict) or set(table) - {"source", "match", *TOKEN_FIELDS}:
+    allowed = {"source", "match", "input_includes_cache_read", *TOKEN_FIELDS}
+    if not isinstance(table, dict) or set(table) - allowed:
         raise ProfileError(
-            f"Profile {name}: {key} takes source, match and {', '.join(TOKEN_FIELDS)}."
+            f"Profile {name}: {key} takes source, match, input_includes_cache_read and "
+            f"{', '.join(TOKEN_FIELDS)}."
         )
     source, match = _observe_source(name, table, key, isolation)
+    includes_cache = table.get("input_includes_cache_read")
+    if includes_cache is not None and not isinstance(includes_cache, bool):
+        raise ProfileError(
+            f"Profile {name}: {key}.input_includes_cache_read must be a boolean."
+        )
     fields = {f: _observe_path(table[f], f"{key}.{f}") for f in TOKEN_FIELDS if f in table}
     if not fields:
         raise ProfileError(f"Profile {name}: {key} names no counter.")
-    return Counters(source=source, fields=fields, match=match)
+    return Counters(
+        source=source,
+        fields=fields,
+        match=match,
+        input_includes_cache_read=includes_cache,
+    )
 
 
 def _observe(name: str, table: Any, isolation: Isolation | None) -> Observe:
@@ -631,9 +656,9 @@ def _observe(name: str, table: Any, isolation: Isolation | None) -> Observe:
     if unknown:
         raise ProfileError(f"Profile {name}: [observe] has unknown keys {sorted(unknown)}")
     version = _string_list(table.get("version_command", []), "observe.version_command")
-    if version and not os.path.isabs(version[0]):
+    if version and not _is_literal_abs_path(version[0]):
         raise ProfileError(
-            f"Profile {name}: observe.version_command must start with an absolute path."
+            f"Profile {name}: observe.version_command must start with a literal absolute path."
         )
     requested = {}
     for key in ("requested_model", "requested_effort"):
@@ -896,14 +921,35 @@ def isolation_problems(iso: Isolation, workdir: Path | None = None) -> list[str]
 
 
 def session_record_paths(iso: Isolation, session: str) -> list[Path]:
-    """The files the CLI keeps this session's record in, under its home."""
-    if not _valid_session_id(session):
+    """Validated regular-file paths for this session's logical record under ``iso.home``."""
+    if not iso.records or not _valid_session_id(session):
         return []
-    paths: set[Path] = set()
-    for pattern in iso.records:
-        resolved = pattern.replace("{session}", glob.escape(session))
-        paths.update(Path(p) for p in glob.glob(str(iso.home / resolved)))
-    return sorted(paths)
+    (primary_rel, primary_path), wal_entry = _resolve_record_set(iso, session)
+    _ = primary_rel
+    paths = [primary_path]
+    if wal_entry is not None:
+        paths.append(wal_entry[1])
+    return paths
+
+
+def read_validated_session_records(
+    iso: Isolation,
+    session: str,
+    *,
+    max_bytes: int = MAX_RECORD_BYTES,
+) -> tuple[tuple[str, bytes], ...]:
+    """Resolve, validate, and bounded-read this session's logical record set.
+
+    Reuses the full PR #50 symlink-safe resolver, bounded O_NOFOLLOW reader,
+    stability checks, and strict UTF-8 JSONL inspection.
+    """
+    return _verify_turn_record(
+        iso,
+        session,
+        before_snapshot=None,
+        is_resume=False,
+        max_bytes=max_bytes,
+    )
 
 
 @dataclass(frozen=True)
@@ -1380,9 +1426,9 @@ def _verify_turn_record(
     before_snapshot: Mapping[str, _FileSnap] | None = None,
     is_resume: bool = False,
     max_bytes: int = MAX_RECORD_BYTES,
-) -> None:
+) -> tuple[tuple[str, bytes], ...]:
     if not iso.records:
-        return
+        return ()
     if not _valid_session_id(session):
         raise InstructionLeak("isolation: no usable session id to check the record")
     assert session is not None
@@ -1395,6 +1441,7 @@ def _verify_turn_record(
         entries.append(wal_entry)
 
     after_snaps: dict[str, _FileSnap] = {}
+    validated_data: list[tuple[str, bytes]] = []
     for rel, path in entries:
         data, snap = _read_record_bounded(
             path,
@@ -1406,6 +1453,7 @@ def _verify_turn_record(
         if path.suffix.lower() == ".jsonl":
             _inspect_jsonl_record(path, data, iso.record_forbid, session)
         after_snaps[rel] = snap
+        validated_data.append((rel, data))
 
     if before_snapshot is not None:
         if not is_resume:
@@ -1439,6 +1487,7 @@ def _verify_turn_record(
                 raise InstructionLeak(
                     f"isolation: session {session} record was not updated during resumed turn"
                 )
+    return tuple(validated_data)
 
 
 def verify_session_record(iso: Isolation, session: str | None) -> None:
@@ -1811,6 +1860,7 @@ def run(
         if out_file is not None and out_file.is_file():
             out_text = out_file.read_text(encoding="utf-8", errors="replace")
         text, new_session = parse_output(profile, stdout, out_file_text=out_text)
+        validated_records: tuple[tuple[str, bytes], ...] = ()
         if record_isolated:
             assert profile.isolation is not None
             if not _valid_session_id(new_session):
@@ -1823,7 +1873,7 @@ def run(
                     f"{profile.name}: resumed session {session!r} returned different "
                     f"session id {new_session!r}"
                 )
-            _verify_turn_record(
+            validated_records = _verify_turn_record(
                 profile.isolation,
                 new_session,
                 before_snapshot=before_snapshot,
@@ -1838,6 +1888,8 @@ def run(
             returncode=proc.returncode,
             seconds=round(time.monotonic() - started, 3),
             stdout=stdout,
+            reported_session=new_session,
+            validated_records=validated_records,
         )
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -2046,6 +2098,12 @@ def check(profile: Profile) -> list[str]:
         problems.append(f"executable not found: {exe}")
     elif os.name == "posix" and not os.access(exe, os.X_OK):
         problems.append(f"executable is not executable: {exe}")
+    if profile.observe and profile.observe.version_command:
+        vexe = Path(profile.observe.version_command[0])
+        if not vexe.is_file():
+            problems.append(f"observe.version_command executable not found: {vexe}")
+        elif os.name == "posix" and not os.access(vexe, os.X_OK):
+            problems.append(f"observe.version_command executable is not executable: {vexe}")
     for key in profile.env_set:
         if key.upper().endswith(("KEY", "TOKEN", "SECRET", "PASSWORD")):
             problems.append(
@@ -2082,6 +2140,7 @@ __all__ = [
     "parse_profile",
     "probe",
     "profiles_dir",
+    "read_validated_session_records",
     "run",
     "session_record_paths",
     "verify_session_record",

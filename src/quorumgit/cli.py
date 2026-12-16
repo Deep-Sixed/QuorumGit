@@ -751,7 +751,10 @@ def cmd_adapter_capabilities(args, cfg) -> int:
             print(f"PROBLEM: {problem}", file=sys.stderr)
         return 1
     snapshot = capabilities.probe_capabilities(
-        profile, cfg.data_dir / "rooms" / "_probe")
+        profile,
+        cfg.data_dir / "rooms" / "_probe",
+        include_host_metadata=bool(getattr(args, "include_host_metadata", False)),
+    )
     if args.json:
         print(json.dumps(snapshot, indent=2, sort_keys=True))
         return 1 if snapshot["problems"] else 0
@@ -1181,6 +1184,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("name")
         sp.add_argument("--json", action="store_true",
                         help="print the capability snapshot as JSON")
+        sp.add_argument("--include-host-metadata", action="store_true",
+                        help="include raw hostname and full executable path in provenance")
 
     add("capabilities", cmd_adapter_capabilities, _capabilities_args, parent=adapter)
 

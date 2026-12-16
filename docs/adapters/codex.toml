@@ -101,6 +101,8 @@ record_forbid = [
 # per-turn counts are in the rollout. input_tokens includes the cached
 # tokens (cached_input_tokens is part of it). On 0.177.4 the rollout records
 # reasoning_effort as null when none is configured, so effort is unavailable.
+# Keep version_command synchronized with executable if you install elsewhere;
+# it runs directly (no shell) with [env].unset/[env].set applied to the ambient env.
 [observe]
 version_command = ["/usr/local/bin/codex", "--version"]
 
@@ -117,6 +119,7 @@ match = { type = "event_msg", "payload.type" = "thread_settings_applied" }
 [observe.tokens.turn]
 source = "record"
 match = { type = "token_usage_record" }
+input_includes_cache_read = true
 input = "$.payload.turn_token_usage.input_tokens"
 output = "$.payload.turn_token_usage.output_tokens"
 cache_read = "$.payload.turn_token_usage.cached_input_tokens"
@@ -125,6 +128,7 @@ cache_write = "$.payload.turn_token_usage.cache_write_input_tokens"
 [observe.tokens.session]
 source = "stdout_jsonl"
 match = { type = "turn.completed" }
+input_includes_cache_read = true
 input = "$.usage.input_tokens"
 output = "$.usage.output_tokens"
 cache_read = "$.usage.cached_input_tokens"
