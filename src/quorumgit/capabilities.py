@@ -554,8 +554,8 @@ def cli_version(
             raise
         if t_out.is_alive() or t_err.is_alive():
             adapters.kill_group(proc)
-            t_out.join(timeout=2)
-            t_err.join(timeout=2)
+            t_out.join(timeout=0.2)
+            t_err.join(timeout=0.2)
             _note(
                 f"cli_version: version_command timed out after {timeout}s "
                 "(stream held open by descendant)"

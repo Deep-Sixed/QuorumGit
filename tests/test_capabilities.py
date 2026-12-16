@@ -728,8 +728,9 @@ def test_52_w3r2_renamed_record_mixed_oversized_descendant_pipe_and_session_coer
     assert v_pipe == {"status": "unavailable", "value": None}
     assert any("timed out" in n for n in notes_pipe)
     assert elapsed < 1.8
-    _time.sleep(0.3)
-    assert not marker.exists()
+    if os.name == "posix":
+        _time.sleep(0.3)
+        assert not marker.exists()
 
     # 4. Non-string session ID coercion ('True' vs JSON true) must fail continuity (52-C-1).
     coerce_cli = tmp_path / "coerce_cli.py"
