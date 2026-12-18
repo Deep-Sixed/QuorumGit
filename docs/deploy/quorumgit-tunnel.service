@@ -1,0 +1,23 @@
+# systemd user unit: the Cloudflare Tunnel that carries OmniLink's requests to
+# QuorumGit's loopback listener. See docs/deploy/omnilink.md.
+# Install: ~/.config/systemd/user/quorumgit-tunnel.service, then
+#   systemctl --user daemon-reload && systemctl --user enable --now quorumgit-tunnel
+
+[Unit]
+Description=Cloudflare Tunnel for the QuorumGit MCP listener
+Documentation=https://github.com/Deep-Sixed/QuorumGit/blob/main/docs/deploy/omnilink.md
+After=network-online.target quorumgit-mcp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The tunnel token is read from a file (mode 0600), never from the command line.
+# Its public hostname route (TCP -> 127.0.0.1:8765) is configured in Cloudflare.
+ExecStart=%h/.local/bin/cloudflared tunnel --no-autoupdate run --token-file %h/.config/quorumgit/tunnel.token
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

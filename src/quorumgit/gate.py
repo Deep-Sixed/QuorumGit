@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from . import audit, git_objects
-from .canonical import stable_hash
+from .canonical import CanonicalError, stable_hash
 from .git_objects import is_zero, zero_oid_like
 from .registry import (
     RegistryError,
@@ -63,7 +63,10 @@ class PushRejected(GateError):
 def operation_hash(operation: dict[str, Any]) -> str:
     if not operation.get("type") or not operation.get("repository"):
         raise GateError("Operation requires 'type' and 'repository' fields.")
-    return stable_hash(operation)
+    try:
+        return stable_hash(operation)
+    except CanonicalError as exc:
+        raise GateError(f"Operation cannot be hashed reproducibly: {exc}") from exc
 
 
 def _validate_takeover_operation(conn: Connection, operation: dict[str, Any]) -> None:

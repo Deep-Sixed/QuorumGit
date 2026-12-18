@@ -1,0 +1,111 @@
+# Example adapter profile: Antigravity CLI, talk mode (read-only discussion).
+#
+# Install as $QUORUMGIT_DATA_DIR/adapters/antigravity.toml (chmod 644) with the
+# bridge docs/adapters/antigravity-stdin.py next to it (chmod 755), and set the
+# two paths below. Validated against Antigravity CLI 1.5.30 on 2026-12-14.
+#
+# Authentication is the CLI's own login: no API key.
+#
+# Instruction isolation: Antigravity injects every instruction file in
+# ~/.gemini/config (AGENTS.md, GEMINI.md and others) into each conversation as
+# "user_global" rules, and has no flag to stop it (verified). The only way to
+# move that directory is HOME. So this profile runs the CLI with HOME set to a
+# directory the operator prepares, holding ONLY links to its login files:
+#
+#     H=~/.quorumgit/profiles/antigravity/home
+#     mkdir -p $H/.config/antigravity && chmod 700 $H
+#     ln -s ~/.config/antigravity/plugin-secrets.json $H/.config/antigravity/
+#     ln -s ~/.config/antigravity/credential-user-scope $H/.config/antigravity/
+#
+# The CLI creates its own state under that home on first use, including the
+# skills it ships (ignored below). [isolation] makes QuorumGit check that home
+# before every turn and the conversation record after it. Never put a
+# credential in this file.
+#
+# This does not confine tools: the CLI still offers its tools to the model,
+# and --sandbox only restricts its terminal. Tool confinement is separate
+# (deferred to AC-M2).
+#
+# Profile isolation assumptions (qualified on Antigravity CLI 1.5.30):
+# - Setting HOME relocates ~/.gemini (config, rules, conversations) as long as
+#   override variables (ANTIGRAVITY_GEMINI_DIR, ANTIGRAVITY_APP_DATA_DIR,
+#   JETSKI_APP_DATA_DIR) are unset below.
+# - Each conversation is stored as <session>.db plus an optional <session>.db-wal
+#   sidecar. QuorumGit scans both files as bounded raw UTF-8 bytes; full SQLite
+#   semantic reconstruction is out of scope for M1-D (deferred to AC-M2).
+
+executable = "/home/USER/.quorumgit/adapters/antigravity-stdin.py"
+timeout_seconds = 600
+
+# --sandbox                  terminal restrictions
+# --disable-slash-commands   no slash-command or skill expansion
+new_session_args = [
+    "/home/USER/.local/bin/agy", "--sandbox", "--disable-slash-commands",
+]
+resume_args = [
+    "/home/USER/.local/bin/agy", "--sandbox", "--disable-slash-commands",
+    "--conversation", "{session}",
+]
+
+[env]
+# Removed so the CLI's own login and isolated HOME are used even if keys or
+# directory overrides are present in the inherited environment.
+unset = [
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "ANTIGRAVITY_GEMINI_DIR",
+    "ANTIGRAVITY_APP_DATA_DIR",
+    "JETSKI_APP_DATA_DIR",
+]
+set = { HOME = "/home/USER/.quorumgit/profiles/antigravity/home" }
+
+[result]
+source = "stdout_json"
+path = "$.response"
+
+[session]
+source = "stdout_json"
+path = "$.conversation_id"
+
+[session_lost]
+# The bridge emits this sentinel ONLY when the CLI fails with a missing
+# conversation diagnostic (unrelated conversation errors do not reset sessions).
+stderr_contains = ["antigravity-bridge: session_lost:"]
+
+[isolation]
+home = "/home/USER/.quorumgit/profiles/antigravity/home"
+forbid = ["AGENTS.md", "GEMINI.md", "CLAUDE.md", "RULES.md", "SKILL.md"]
+ignore = [".gemini/antigravity-cli/builtin"]
+records = [
+    ".gemini/antigravity-cli/conversations/{session}.db",
+    ".gemini/antigravity-cli/conversations/{session}.db-wal",
+]
+# Matched as raw UTF-8 bytes against .db and optional associated .db-wal
+# (best-effort; see header note on SQLite limitations).
+record_forbid = ["user_global"]
+
+# What the CLI reports about each turn, for `quorumgit adapter capabilities`
+# (verified on 1.5.30, 2026-12-14). The bridge passes on the result's usage
+# (running totals for the conversation) and the sum of this invocation's
+# step usages. Neither the output nor the conversation record (SQLite, not
+# JSON lines) shows which model ran or at what effort, so both are
+# unavailable. In print mode the CLI lists its tools to the model and runs in
+# permission mode request-review; tool confinement is separate (AC-M2).
+# Keep version_command synchronized with the agy binary path if installed elsewhere;
+# it runs directly (no shell) with [env].unset/[env].set applied to the ambient env.
+[observe]
+version_command = ["/home/USER/.local/bin/agy", "--version"]
+
+[observe.tokens.turn]
+source = "stdout_json"
+input_includes_cache_read = false
+input = "$.turn_usage.input_tokens"
+output = "$.turn_usage.output_tokens"
+cache_read = "$.turn_usage.cache_read_tokens"
+
+[observe.tokens.session]
+source = "stdout_json"
+input_includes_cache_read = false
+input = "$.usage.input_tokens"
+output = "$.usage.output_tokens"
+cache_read = "$.usage.cache_read_tokens"

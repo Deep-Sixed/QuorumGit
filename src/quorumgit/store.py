@@ -57,6 +57,14 @@ REQUIRED_TABLES = (
     "ref_updates",
     "operation_approval_policies",
     "operation_approval_roles",
+    "rooms",
+    "room_creators",
+    "room_participants",
+    "room_messages",
+    "room_deliveries",
+    "dispatcher_leases",
+    "room_alerts",
+    "mcp_tokens",
 )
 
 # Engine-level governance rules. A store missing any of these would still
@@ -76,6 +84,16 @@ REQUIRED_TRIGGERS = (
     "repositories_default_ref_namespaces",
     "protected_refs_require_full_name",
     "protected_ref_updates_require_full_name",
+    "room_messages_no_update",
+    "room_messages_no_delete",
+    "room_deliveries_terminal_is_final",
+    "room_deliveries_valid_transition",
+    "room_deliveries_claim_advances_fence",
+    "room_deliveries_no_delete",
+    "room_alerts_acknowledge_only",
+    "room_alerts_no_delete",
+    "mcp_tokens_revoke_only",
+    "mcp_tokens_no_delete",
 )
 
 

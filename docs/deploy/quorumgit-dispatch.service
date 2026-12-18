@@ -1,0 +1,42 @@
+# systemd user unit for the QuorumGit conversation-room dispatcher.
+# Install: see docs/deploy/dispatcher.md. Copy to
+#   ~/.config/systemd/user/quorumgit-dispatch.service
+# then: systemctl --user daemon-reload && systemctl --user enable --now quorumgit-dispatch
+
+[Unit]
+Description=QuorumGit conversation-room dispatcher
+Documentation=https://github.com/Deep-Sixed/QuorumGit/blob/main/docs/deploy/dispatcher.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# The quorumgit installed with `uv tool install` (adjust if installed elsewhere).
+ExecStart=%h/.local/bin/quorumgit dispatch --poll-seconds 5
+
+# The store the dispatcher drives (adapter profiles live in its adapters/ folder).
+Environment=QUORUMGIT_DATA_DIR=%h/.quorumgit
+# Deliberately minimal: profiles name absolute executables and never rely on PATH.
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Agents use their own subscription logins; provider API keys are never passed on.
+UnsetEnvironment=ANTHROPIC_API_KEY OPENAI_API_KEY
+# Optional: credentials the agent CLIs need for unattended use (for example a
+# long-lived login token). chmod 600; never put credentials in a profile.
+EnvironmentFile=-%h/.config/quorumgit/dispatch.env
+
+Restart=on-failure
+RestartSec=30
+
+# Stopping: the FIRST SIGTERM makes the dispatcher finish the turn in progress
+# and exit cleanly. KillMode=mixed sends that signal to the dispatcher only —
+# the default would also signal the agent CLI mid-turn and break the turn.
+# TimeoutStopSec must exceed the longest adapter profile timeout (600 s in the
+# examples); after it, systemd kills everything and the next start marks the
+# interrupted turn `uncertain`.
+KillMode=mixed
+TimeoutStopSec=660
+
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

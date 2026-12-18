@@ -8,16 +8,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
 import sys
 
 from . import (
     __version__,
+    adapters,
     audit,
+    capabilities,
     config,
+    dispatcher,
     gate,
     git_objects,
     handoff,
+    mcp,
+    mcp_http,
     registry,
+    rooms,
     store,
     trees,
     work,
@@ -711,6 +719,100 @@ def cmd_hook_reference_transaction(args, cfg) -> int:
 # -------------------------------------------------------------------- audit
 
 
+def cmd_adapter_list(args, cfg) -> int:
+    print(f"profiles directory: {adapters.profiles_dir(cfg)}")
+    for name in adapters.list_profiles(cfg):
+        print(name)
+    return 0
+
+
+def cmd_adapter_probe(args, cfg) -> int:
+    """Invoke a profile once with a trivial prompt: is the agent logged in?"""
+    profile = adapters.load_profile(cfg, args.name)
+    problems = adapters.check(profile)
+    if problems:
+        for problem in problems:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        return 1
+    result = adapters.probe(profile, cfg.data_dir / "rooms" / "_probe")
+    answered = result.text.strip().strip(".").upper() == "OK"
+    print(f"profile {profile.name}: replied in {result.seconds}s; "
+          f"session {'reported' if result.native_session else 'not reported'}; "
+          + ("answer OK" if answered else f"unexpected answer {result.text.strip()[:80]!r}"))
+    return 0
+
+
+def cmd_adapter_capabilities(args, cfg) -> int:
+    """Probe what a profile's CLI reports: model, effort, sessions, counters."""
+    profile = adapters.load_profile(cfg, args.name)
+    problems = adapters.check(profile)
+    if problems:
+        for problem in problems:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        return 1
+    snapshot = capabilities.probe_capabilities(
+        profile,
+        cfg.data_dir / "rooms" / "_probe",
+        include_host_metadata=bool(getattr(args, "include_host_metadata", False)),
+    )
+    if args.json:
+        print(json.dumps(snapshot, indent=2, sort_keys=True))
+        return 1 if snapshot["problems"] else 0
+
+    def shown(value: dict) -> str:
+        if value["status"] != "observed":
+            return "unavailable"
+        return f"{value['value']} ({value['method']})"
+
+    print(f"profile {profile.name}: probed {snapshot['probed_at']}")
+    print(f"  cli version: {shown(snapshot['cli_version'])}")
+    for key in ("model", "effort"):
+        item = snapshot[key]
+        print(f"  {key}: requested {item['requested'] or '(CLI default)'}; "
+              f"observed {shown(item['observed'])}; {item['check']}")
+    sess = snapshot["session"]
+    print(f"  session: reported {sess['reported']}; resumed {sess['resumed']}; "
+          f"same id on resume {sess['resume_keeps_id']}")
+    for counter in snapshot["tokens"].values():
+        print(f"  tokens per {counter['scope']} ({counter['method']}): "
+              f"{counter['semantics']}, verified {counter['semantics_verified']}")
+        for n, turn in enumerate(counter["turns"], start=1):
+            print(f"    turn {n}: " + ", ".join(
+                f"{k}={v['value'] if v['status'] == 'observed' else 'unavailable'}"
+                for k, v in turn.items()))
+    for note in snapshot["notes"]:
+        print(f"  note: {note}")
+    for problem in snapshot["problems"]:
+        print(f"  PROBLEM: {problem}")
+    print("  ok" if not snapshot["problems"] else f"  {len(snapshot['problems'])} problem(s)")
+    return 1 if snapshot["problems"] else 0
+
+
+def cmd_adapter_check(args, cfg) -> int:
+    """Validate an installed profile and show what it would run. Never runs it."""
+    profile = adapters.load_profile(cfg, args.name)
+    workdir = cfg.data_dir / "rooms" / "<room>"
+    out_file = cfg.data_dir / "<scratch>" / "reply.txt"
+    out = out_file if profile.result.source == "out_file" else None
+    print(f"profile {profile.name}: {profile.source_path}")
+    print(f"  timeout: {profile.timeout_seconds}s")
+    print("  new session: " + json.dumps(adapters.build_argv(
+        profile, workdir=workdir, session=None, out_file=out)))
+    if profile.resume_args is not None:
+        print("  resume:      " + json.dumps(adapters.build_argv(
+            profile, workdir=workdir, session="<session>", out_file=out)))
+    else:
+        print("  resume:      (not supported; every turn starts a new session)")
+    print(f"  env unset: {list(profile.env_unset)}  env set: {sorted(profile.env_set)}")
+    print(f"  reply from: {profile.result.source}"
+          + (f" {profile.result.path}" if profile.result.path else ""))
+    problems = adapters.check(profile)
+    for problem in problems:
+        print(f"  PROBLEM: {problem}")
+    print("  ok" if not problems else f"  {len(problems)} problem(s)")
+    return 0 if not problems else 1
+
+
 def cmd_audit(args, cfg) -> int:
     with store.session(cfg) as conn:
         for event in audit.events(conn, entity=args.entity,
@@ -718,6 +820,267 @@ def cmd_audit(args, cfg) -> int:
             print(f"{event['id']}\t{event['created_at']}\t{event['event_type']}"
                   f"\t{event['entity']}:{event['entity_id']}"
                   f"\t{event['agent'] or '-'}")
+    return 0
+
+
+# ------------------------------------------------------------- room commands
+
+
+def _body(text: str) -> str:
+    """A message body: the argument itself, or stdin when it is '-'."""
+    return sys.stdin.read() if text == "-" else text
+
+
+def _seat(spec: str) -> tuple[str, str]:
+    agent, _, profile = spec.partition(":")
+    if not agent:
+        raise SystemExit(f"Invalid --seat {spec!r}: expected <agent>[:<profile>].")
+    return agent, profile or rooms.MANUAL_PROFILE
+
+
+def cmd_room_create(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.create_room(
+            conn, args.name, args.topic, owner=_agent(args, cfg),
+            seats=[_seat(s) for s in args.seat], max_turns=args.max_turns,
+            min_turns=args.min_turns, max_attempts=args.max_attempts,
+            deadline_seconds=(args.deadline_minutes * 60
+                              if args.deadline_minutes else None),
+        )
+        conn.commit()
+    print(f"room {room['name']} created: {len(args.seat)} seats, "
+          f"max {room['max_turns']} turns, owner {room['owner']}")
+    return 0
+
+
+def cmd_room_post(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        result = rooms.post(conn, args.name, _body(args.text), author=_agent(args, cfg))
+        conn.commit()
+    queued = result["queued_delivery"]
+    print(f"message {result['message_id']} posted"
+          + (f"; delivery {queued} queued" if queued else ""))
+    return 0
+
+
+def cmd_room_reply(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        result = rooms.reply(conn, args.name, _body(args.text), agent=_agent(args, cfg))
+        conn.commit()
+    print(f"turn {result['turn']} recorded ({result['status']})"
+          + (f"; room closed: {result['outcome']}" if result["outcome"] else ""))
+    return 0
+
+
+def cmd_room_show(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        view = rooms.show(conn, args.name)
+    if args.json:
+        print(json.dumps(view, indent=2, ensure_ascii=False))
+        return 0
+    room = view["room"]
+    print(f"room {room['name']} [{room['status']}"
+          + (f": {room['outcome']}" if room["outcome"] else "")
+          + f"] turns {room['turns_reserved']}/{room['max_turns']}"
+          f"  owner {room['owner']}")
+    print(f"topic: {room['topic']}")
+    print("seats: " + ", ".join(
+        f"{p['seat']}={p['agent']}({p['adapter_profile']})"
+        for p in view["participants"]))
+    for m in view["messages"]:
+        who = m["agent"] if m["author_kind"] == "participant" else m["author_kind"]
+        head = f"--- #{m['id']} {who}"
+        if m["turn"] is not None:
+            head += f" turn {m['turn']} [{m['status']}]"
+        print(head)
+        print(m["body"].rstrip())
+    live = view["live_delivery"]
+    if live:
+        print(f"--- next: {live['agent']} (delivery {live['id']}, {live['state']})")
+    return 0
+
+
+def cmd_room_list(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        for room in rooms.list_rooms(conn):
+            print(f"{room['id']}\t{room['name']}\t{room['status']}"
+                  f"\t{room['outcome'] or '-'}"
+                  f"\t{room['turns_reserved']}/{room['max_turns']}")
+    return 0
+
+
+def cmd_room_requeue(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        result = rooms.requeue(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"delivery {result['delivery']} re-queued")
+    return 0
+
+
+def cmd_room_allow_creator(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        rooms.set_room_creator(conn, args.name, allowed=not args.remove,
+                               actor=getattr(args, "agent", None) or cfg.agent)
+        conn.commit()
+    verb = "may no longer" if args.remove else "may now"
+    print(f"agent {args.name} {verb} create rooms")
+    return 0
+
+
+def cmd_room_alerts(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        found = rooms.alerts(conn, include_acknowledged=args.all)
+    for alert in found:
+        state = (f"acknowledged by {alert['acknowledged_by']}"
+                 if alert["acknowledged_at"] else "OPEN")
+        detail = alert["detail"]
+        why = detail.get("error") or detail.get("reason") or ""
+        print(f"{alert['id']}\t{alert['room']}\t{alert['kind']}\t{state}"
+              + (f"\t{why[:120]}" if why else ""))
+    if not found:
+        print("no open alerts" if not args.all else "no alerts")
+    return 0
+
+
+def cmd_room_ack(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        rooms.acknowledge_alert(conn, args.alert_id, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"alert {args.alert_id} acknowledged")
+    return 0
+
+
+def _when(epoch: int, now: int) -> str:
+    delta = epoch - now
+    return f"in {delta}s" if delta >= 0 else f"{-delta}s ago"
+
+
+def cmd_dispatch(args, cfg) -> int:
+    if args.status:
+        with store.session(cfg) as conn:
+            info = dispatcher.status(conn)
+        lease = info["lease"]
+        if lease is None:
+            print("dispatcher: not running (no lease)")
+        elif lease["live"]:
+            print(f"dispatcher: running as {lease['holder']} "
+                  f"(lease expires {_when(lease['expires_at'], info['now'])})")
+        else:
+            print(f"dispatcher: NOT running — last holder {lease['holder']}, "
+                  f"lease expired {_when(lease['expires_at'], info['now'])} "
+                  "(its claimed turns are recovered on next start)")
+        rooms_waiting = info["waiting_rooms"]
+        print(f"rooms waiting for a turn: {len(rooms_waiting)}"
+              + (f" ({', '.join(rooms_waiting)})" if rooms_waiting else ""))
+        print(f"open alerts: {info['open_alerts']}"
+              + (" — see `quorumgit room alerts`" if info["open_alerts"] else ""))
+        return 0
+
+    def log(message: str) -> None:
+        print(f"[dispatch] {message}", flush=True)
+
+    worker = dispatcher.Dispatcher(cfg, log=log)
+    stopping = {"requested": False}
+
+    def request_stop(signum, frame) -> None:
+        # First signal: finish the turn in progress, then exit cleanly.
+        # Second signal: interrupt now (the agent is killed, its turn is
+        # marked uncertain).
+        if stopping["requested"]:
+            raise KeyboardInterrupt
+        stopping["requested"] = True
+        log("stop requested; finishing the current turn (signal again to interrupt)")
+
+    previous = {}
+    for name in ("SIGTERM", "SIGINT"):
+        signum = getattr(signal, name, None)
+        if signum is not None:
+            try:
+                previous[signum] = signal.signal(signum, request_stop)
+            except ValueError:  # not the main thread
+                pass
+    log(f"holder {worker.holder}; "
+        + ("draining pending turns" if args.once else "polling; Ctrl-C to stop"))
+    try:
+        results = worker.run(once=args.once, room_name=args.room,
+                             poll_seconds=args.poll_seconds,
+                             should_stop=lambda: stopping["requested"])
+    except KeyboardInterrupt:
+        log("interrupted")
+        return 130
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    log(f"{len(results)} turn(s) handled" + ("; stopped" if stopping["requested"] else ""))
+    return 0
+
+
+def cmd_room_pause(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.pause(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"room {room['name']} paused: no new turn starts until it is resumed")
+    return 0
+
+
+def cmd_room_resume(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.resume(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"room {room['name']} resumed")
+    return 0
+
+
+# ------------------------------------------------------------- MCP server
+
+
+def cmd_mcp_serve(args, cfg) -> int:
+    if args.http:
+        hosts = [*args.allow_host,
+                 *mcp_http.hosts_from_env(os.environ.get(mcp_http.ALLOW_HOST_ENV))]
+        return mcp_http.serve_http(cfg, args.http, allowed_hosts=hosts,
+                                   allowed_origins=args.allow_origin)
+    if args.allow_host or args.allow_origin:
+        raise SystemExit("--allow-host and --allow-origin apply only with --http.")
+    return mcp.serve_stdio(cfg, os.environ.get(mcp.TOKEN_ENV))
+
+
+def cmd_mcp_token_issue(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        token = mcp.issue_token(conn, args.name, actor=_agent(args, cfg),
+                                label=args.label or "")
+        conn.commit()
+    print(f"MCP token for {args.name} (shown once; store it as a secret):",
+          file=sys.stderr)
+    print(token)
+    return 0
+
+
+def cmd_mcp_token_list(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        tokens = mcp.list_tokens(conn)
+    for t in tokens:
+        state = "revoked" if t["revoked_at"] else "active"
+        print(f"{t['id']}\t{t['agent']}\t{state}\t{t['label'] or '-'}"
+              f"\tissued by {t['created_by'] or '-'}")
+    if not tokens:
+        print("no MCP tokens")
+    return 0
+
+
+def cmd_mcp_token_revoke(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        mcp.revoke_token(conn, args.token_id, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"MCP token {args.token_id} revoked")
+    return 0
+
+
+def cmd_room_close(args, cfg) -> int:
+    with store.session(cfg) as conn:
+        room = rooms.close_room(conn, args.name, actor=_agent(args, cfg))
+        conn.commit()
+    print(f"room {room['name']} closed ({room['outcome']})")
     return 0
 
 
@@ -809,6 +1172,22 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--agent", help="operator making the change"),
     ), parent=agent)
     add("list", cmd_agent_list, parent=agent)
+
+    adapter = sub.add_parser("adapter").add_subparsers(dest="sub", required=True)
+    add("list", cmd_adapter_list, parent=adapter)
+    add("check", cmd_adapter_check,
+        lambda sp: sp.add_argument("name"), parent=adapter)
+    add("probe", cmd_adapter_probe,
+        lambda sp: sp.add_argument("name"), parent=adapter)
+
+    def _capabilities_args(sp):
+        sp.add_argument("name")
+        sp.add_argument("--json", action="store_true",
+                        help="print the capability snapshot as JSON")
+        sp.add_argument("--include-host-metadata", action="store_true",
+                        help="include raw hostname and full executable path in provenance")
+
+    add("capabilities", cmd_adapter_capabilities, _capabilities_args, parent=adapter)
 
     task = sub.add_parser("task").add_subparsers(dest="sub", required=True)
     add("add", cmd_task_add, lambda sp: (
@@ -939,6 +1318,109 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--entity-id", type=int),
         sp.add_argument("--limit", type=int, default=100),
     ))
+    add("dispatch", cmd_dispatch, lambda sp: (
+        sp.add_argument("--once", action="store_true",
+                        help="run pending turns until none remain, then exit"),
+        sp.add_argument("--room", help="only drive this room"),
+        sp.add_argument("--poll-seconds", type=float,
+                        default=dispatcher.DEFAULT_POLL_SECONDS),
+        sp.add_argument("--status", action="store_true",
+                        help="report the lease, waiting rooms and open alerts; "
+                             "runs nothing"),
+    ))
+
+    room = sub.add_parser("room").add_subparsers(dest="sub", required=True)
+    add("create", cmd_room_create, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--topic", required=True),
+        sp.add_argument("--seat", action="append", required=True,
+                        metavar="AGENT[:PROFILE]",
+                        help="seat an agent; repeat in turn order "
+                             f"(profile defaults to {rooms.MANUAL_PROFILE!r})"),
+        sp.add_argument("--max-turns", type=int, default=rooms.DEFAULT_MAX_TURNS),
+        sp.add_argument("--min-turns", type=int, default=rooms.DEFAULT_MIN_TURNS),
+        sp.add_argument("--max-attempts", type=int,
+                        default=rooms.DEFAULT_MAX_ATTEMPTS),
+        sp.add_argument("--deadline-minutes", type=int,
+                        help="close the room this long after creation"),
+        sp.add_argument("--agent", help="room owner"),
+    ), parent=room)
+    add("post", cmd_room_post, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("text", help="message text, or '-' to read stdin"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("reply", cmd_room_reply, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("text", help="reply text, or '-' to read stdin; its "
+                                     "last line must be STATUS: CONTINUE|"
+                                     "CONSENSUS|BLOCKED"),
+        sp.add_argument("--agent", help="the seated agent whose turn it is"),
+    ), parent=room)
+    add("show", cmd_room_show, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--json", action="store_true"),
+    ), parent=room)
+    add("list", cmd_room_list, parent=room)
+    add("requeue", cmd_room_requeue, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("alerts", cmd_room_alerts, lambda sp: (
+        sp.add_argument("--all", action="store_true",
+                        help="include acknowledged alerts"),
+    ), parent=room)
+    add("ack", cmd_room_ack, lambda sp: (
+        sp.add_argument("alert_id", type=int),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("allow-creator", cmd_room_allow_creator, lambda sp: (
+        sp.add_argument("name", help="agent to authorize"),
+        sp.add_argument("--remove", action="store_true"),
+        sp.add_argument("--agent", help="operator making the change"),
+    ), parent=room)
+    add("close", cmd_room_close, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="room owner or an operator"),
+    ), parent=room)
+    add("pause", cmd_room_pause, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="operator pausing the room"),
+    ), parent=room)
+    add("resume", cmd_room_resume, lambda sp: (
+        sp.add_argument("name"),
+        sp.add_argument("--agent", help="operator resuming the room"),
+    ), parent=room)
+
+    mcp_parser = sub.add_parser(
+        "mcp", help="the MCP server for conversation rooms"
+    ).add_subparsers(dest="sub", required=True)
+    add("serve", cmd_mcp_serve, lambda sp: (
+        sp.add_argument("--http", metavar="HOST:PORT",
+                        help="serve Streamable HTTP on a loopback address "
+                             "(e.g. 127.0.0.1:8765) instead of stdio; every "
+                             "request authenticates with its own bearer token"),
+        sp.add_argument("--allow-host", action="append", default=[],
+                        metavar="NAME[:PORT]",
+                        help="also accept this Host header (the name your TLS "
+                             "proxy forwards with); repeatable"),
+        sp.add_argument("--allow-origin", action="append", default=[],
+                        metavar="SCHEME://HOST[:PORT]",
+                        help="accept requests carrying this browser Origin; "
+                             "repeatable (default: none)"),
+    ), parent=mcp_parser)
+    token = mcp_parser.add_parser("token").add_subparsers(dest="token_sub",
+                                                          required=True)
+    add("issue", cmd_mcp_token_issue, lambda sp: (
+        sp.add_argument("name", help="agent the token acts as"),
+        sp.add_argument("--label", help="a note to tell tokens apart"),
+        sp.add_argument("--agent", help="operator issuing the token"),
+    ), parent=token)
+    add("list", cmd_mcp_token_list, parent=token)
+    add("revoke", cmd_mcp_token_revoke, lambda sp: (
+        sp.add_argument("token_id", type=int),
+        sp.add_argument("--agent", help="operator revoking the token"),
+    ), parent=token)
     return p
 
 
@@ -954,8 +1436,12 @@ def main(argv: list[str] | None = None) -> int:
         trees.WorktreeError,
         gate.GateError,
         handoff.HandoffError,
+        rooms.RoomError,
         config.ConfigError,
+        adapters.AdapterError,
+        dispatcher.DispatcherError,
         git_objects.GitObjectError,
+        mcp.McpError,
     ) as exc:
         print(f"[quorumgit] ERROR: {exc}", file=sys.stderr)
         return 1

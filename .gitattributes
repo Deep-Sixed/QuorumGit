@@ -1,0 +1,2 @@
+# Conformance vectors are pinned by SHA-256; check them out byte-exact on every OS.
+tests/vectors/** -text
