@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from quorumgit import adapters, dispatcher, registry, rooms, store
+from quorumgit import adapters, audit, dispatcher, registry, rooms, store
 from quorumgit.config import Config
 
 FAKE = str(Path(__file__).with_name("fake_agent.py"))
@@ -168,6 +168,43 @@ def test_timeout_makes_the_turn_uncertain_alerts_and_never_retries(env):
     conn.commit()
     live = rooms.live_delivery(conn, rooms.get_room(conn, "r")["id"])
     assert live is not None and live["state"] == "pending"
+
+
+def test_timeout_after_room_closes_does_not_stop_dispatcher(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONSENSUS"}, timeout=2)
+    rooms.create_room(conn, "next", "Next queued room", owner=OPERATOR,
+                      seats=[("beta", "beta"), ("alpha", "manual")])
+    rooms.post(conn, "next", "Process this after the closed room", author=OPERATOR)
+    conn.commit()
+    real_run = adapters.run
+
+    def close_on_start(profile, *args, on_start, **kwargs):
+        def started(pgid):
+            on_start(pgid)
+            with store.session(cfg) as other:
+                rooms.close_room(other, "r", actor=OPERATOR)
+
+        return real_run(profile, *args,
+                        on_start=started if profile.name == "alpha" else on_start, **kwargs)
+
+    monkeypatch.setattr(adapters, "run", close_on_start)
+    results = _drain(cfg)
+    assert [(r.room, r.outcome) for r in results] == [
+        ("r", "stale"), ("next", "completed"),
+    ]
+    assert _room_state(cfg)["room"]["outcome"] == "closed_by_owner"
+    assert rooms.alerts(conn) == []
+    stale = [e for e in audit.events(conn, limit=100)
+             if e["event_type"] == "room.stale_result"]
+    assert len(stale) == 1
+    event = stale[0]
+    assert event["agent"] == "alpha"
+    assert event["detail"]["room"] == "r"
+    assert event["detail"]["after"] == "timeout"
+    assert isinstance(event["detail"]["delivery_id"], int)
+    assert event["detail"]["timeout_seconds"] == 2
+    assert event["detail"]["error"]
 
 
 def test_crashing_agent_is_retried_then_the_room_fails(env):

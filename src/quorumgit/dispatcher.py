@@ -252,7 +252,23 @@ class Dispatcher:
                 base_env=self.base_env,
             )
         except adapters.AdapterTimeout as exc:
-            rooms.fail(self.conn, delivery_id, fence, str(exc), uncertain=True)
+            try:
+                rooms.fail(self.conn, delivery_id, fence, str(exc), uncertain=True)
+            except rooms.StaleResult as stale:
+                # The delivery was cancelled (e.g. the room closed) while the
+                # agent ran: no owner alert, but record why the timeout was
+                # dropped, then carry on with the next room.
+                self.conn.rollback()
+                audit.record(self.conn, "room.stale_result", "room", room["id"],
+                             agent=seat["agent"],
+                             detail={"room": name, "delivery_id": delivery_id,
+                                     "after": "timeout",
+                                     "timeout_seconds": profile.timeout_seconds,
+                                     "error": str(stale)})
+                self.conn.commit()
+                self.log(f"{name}: {seat['agent']} timed out after its delivery "
+                         "was cancelled; result discarded")
+                return TurnResult(name, seat["agent"], "stale", str(stale))
             self.conn.commit()
             self.log(f"{name}: {seat['agent']} timed out; turn uncertain, owner alerted")
             return TurnResult(name, seat["agent"], "uncertain", str(exc))
