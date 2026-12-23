@@ -367,7 +367,7 @@ Over MCP, authorization is strict: the CLI's bootstrap mode never applies, a roo
 
 Conversation rooms (see [docs/design/conversation-rooms.md](docs/design/conversation-rooms.md)) invoke agents through their own command-line programs, under the logins those programs already have — no API key is required. QuorumGit contains no agent-specific code: one generic adapter runs whatever an **adapter profile** declares.
 
-A profile is a TOML file in `$QUORUMGIT_DATA_DIR/adapters/<name>.toml` that states the program's absolute path, its arguments for a new and a resumed session, a mandatory timeout, environment variables to remove or set, and where the reply and the session id appear in its output (a JSON object, JSON-lines events, or an output file). Commented, validated examples for two agent CLIs are in [docs/adapters/](docs/adapters/).
+A profile is a TOML file in `$QUORUMGIT_DATA_DIR/adapters/<name>.toml` that states the program's absolute path, its arguments for a new and a resumed session, a mandatory timeout, environment variables to remove or set, and where the reply and the session id appear in its output (a JSON object, JSON-lines events, or an output file). Commented, validated examples for two agent CLIs are in [docs/adapters/](docs/adapters/). A proposed design for API-based participants, run through a small wrapper executable and an ordinary profile with no change to QuorumGit, is in [docs/design/api-adapter.md](docs/design/api-adapter.md); its example profile, `docs/adapters/api-wrapper.toml`, is not yet qualified.
 
 ```bash
 quorumgit adapter list            # installed profiles
