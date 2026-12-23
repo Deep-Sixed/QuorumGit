@@ -5,7 +5,7 @@ This is the short version of how a coding agent should behave in a repository go
 ## Identity
 
 - Always act as your own registered agent: set `QUORUMGIT_AGENT` (or pass `--agent`) once per session and never change it to another agent's name. Identity is asserted, not authenticated — QuorumGit trusts you to be who you say you are.
-- Never vote on an approval you requested, benefit from, or intend to carry out. The repository's policy refuses most of these; under quorum policy a consumer's own yes vote is explicitly excluded from authorizing that consumer, but agents should still keep approval and execution separate when possible.
+- Never vote on an approval you requested, benefit from, or intend to carry out. The repository's policy refuses most of these; under quorum policy a consumer's own yes vote is explicitly excluded from authorizing that consumer, but agents should still keep approval and execution separate when possible. If your own yes vote completes a quorum, the approval can read `approved` and still refuse you; an agent that did not vote yes has to carry it out.
 
 ## The work loop
 

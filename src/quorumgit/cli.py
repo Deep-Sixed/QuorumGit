@@ -629,6 +629,11 @@ def cmd_approve_prepare(args, cfg) -> int:
                     key: approval[key] for key in ("id", "status", "threshold")
                 }
             conn.commit()
+        repo_id = gate.get_repository(conn, args.repo)["id"]
+        quorum = any(
+            gate.approval_policy(conn, repo_id, entry["operation"]["type"])["quorum"]
+            for entry in plan["operations"]
+        )
     if args.json:
         print(json.dumps(plan, indent=2, sort_keys=True))
         return 1 if plan["refusals"] else 0
@@ -659,6 +664,10 @@ def cmd_approve_prepare(args, cfg) -> int:
             approval = entry["approval"]
             print(f"    approval {approval['id']} status={approval['status']} "
                   f"threshold={approval['threshold']}")
+    if quorum:
+        print("note: under quorum policy the pusher's own yes vote does not count "
+              "for its own push, so an approved operation may still refuse a "
+              "pusher who voted.")
     if plan["operations"] and not args.request and not plan["refusals"]:
         print("re-run with --request to open these approvals.")
     return 1 if plan["refusals"] else 0

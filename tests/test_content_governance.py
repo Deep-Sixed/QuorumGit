@@ -559,6 +559,30 @@ def test_prepare_cli_requests_every_required_approval(
         assert gate.get_approval(conn, entry["hash"])["status"] == "consumed"
 
 
+def test_prepare_cli_notes_the_quorum_vote_rule(
+    committed_conn, tmp_path, cfg, monkeypatch, capsys
+):
+    conn = committed_conn
+    repo_name, _hub, clone, a, _b = _setup(conn, tmp_path)
+    ensure_agent(conn, OPERATOR, "operator")
+    conn.commit()
+    _edit(clone, "README.md", message="docs")
+    monkeypatch.setenv("QUORUMGIT_DATA_DIR", str(cfg.data_dir))
+    monkeypatch.setenv("QUORUMGIT_AGENT", a)
+    argv = [
+        "approve", "prepare", "--repo", repo_name, "--ref", "main",
+        "-C", str(clone),
+    ]
+
+    assert cli.main(argv) == 0
+    assert "own yes vote does not count" not in capsys.readouterr().out
+
+    registry.set_approval_policy(conn, repo_name, actor=OPERATOR, quorum=True)
+    conn.commit()
+    assert cli.main(argv) == 0
+    assert "own yes vote does not count" in capsys.readouterr().out
+
+
 def test_prepare_reports_refusals_without_writing(committed_conn, tmp_path, cfg):
     conn = committed_conn
     repo_name, _hub, clone, a, b = _setup(conn, tmp_path)
