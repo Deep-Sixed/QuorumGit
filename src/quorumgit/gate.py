@@ -223,7 +223,9 @@ def required_approvals(
     policy lets it vote) and a takeover's beneficiary — and never less than
     the policy's fixed threshold. During consumption, a quorum approver who is
     also the consumer is excluded from both the yes-vote count and the quorum
-    denominator, so its own vote never authorizes its own action.
+    denominator, so its own vote never authorizes its own action. An eligible
+    consumer who did not vote yes stays in the denominator, so it can need one
+    more yes vote from the others than a consumer who did.
     """
     if not policy["quorum"]:
         return policy["threshold"]
@@ -260,11 +262,22 @@ def _authorization_refusal(
     )
     if eligible < required:
         basis = " (2/3 + 1 of eligible approvers)" if policy["quorum"] else ""
-        own_vote = (
-            f" {consumer['name']}'s own yes vote is excluded from its authorization."
-            if consumer is not None and consumer_voted
-            else ""
-        )
+        own_vote = ""
+        if consumer is not None and consumer_voted:
+            own_vote = (
+                f" {consumer['name']}'s own yes vote is excluded from its "
+                "authorization."
+            )
+            if _eligible_approvals(conn, approval, policy) >= required_approvals(
+                conn, approval, policy
+            ):
+                # Still approved for others, so vote() accepts no more votes.
+                return (
+                    f"Approval {approval['id']} has {eligible} eligible approval(s) "
+                    f"from other agents; {consumer['name']} needs {required}"
+                    f"{basis}.{own_vote} The approval is complete and takes no "
+                    "further votes; an agent that did not vote yes can carry it out."
+                )
         return (
             f"Approval {approval['id']} has {eligible} eligible approval(s); the "
             f"repository policy now requires {required}{basis}.{own_vote} Eligible "

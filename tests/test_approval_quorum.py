@@ -103,6 +103,55 @@ def test_quorum_consumer_vote_does_not_authorize_itself(quorum_store, tmp_path):
     assert gate.get_approval_by_id(conn, approval["id"])["status"] == "consumed"
 
 
+@pytest.mark.parametrize(("own_vote", "others_needed"), [(False, 4), (True, 3)])
+def test_consumer_vote_changes_its_own_bar(
+    quorum_store, tmp_path, own_vote, others_needed
+):
+    """Documented: of five approvers, a voting consumer needs 3 others, else 4."""
+    _local, conn = quorum_store
+    _operators(conn, "a", "b", "c", "d", "e")
+    repo = register_repo(conn, tmp_path / "q-consumer-bar")
+    registry.set_approval_policy(
+        conn, repo, actor="a", quorum=True, requester_may_vote=True
+    )
+
+    op = _op(repo)
+    approval = gate.request_approval(conn, op, "a")
+    if own_vote:
+        gate.vote(conn, approval["id"], "a", True)
+    others = ("b", "c", "d", "e")[:others_needed]
+    for voter in others:
+        assert gate.approved_instance(conn, op, consumer="a") is None
+        gate.vote(conn, approval["id"], voter, True)
+    assert gate.approved_instance(conn, op, consumer="a") is not None
+
+
+def test_refusal_does_not_suggest_votes_a_complete_approval_rejects(
+    quorum_store, tmp_path
+):
+    """a's vote completes the quorum, so a is refused and nobody can add votes."""
+    _local, conn = quorum_store
+    _operators(conn, "a", "b", "c", "d")
+    repo = register_repo(conn, tmp_path / "q-complete")
+    registry.set_approval_policy(
+        conn, repo, actor="a", quorum=True, requester_may_vote=True
+    )
+
+    op = _op(repo)
+    approval = gate.request_approval(conn, op, "a")
+    for voter in ("a", "b", "c"):
+        approval = gate.vote(conn, approval["id"], voter, True)
+    assert approval["status"] == "approved"
+
+    refusal = gate.approval_refusal(conn, op, consumer="a")
+    assert refusal is not None
+    assert "takes no further votes" in refusal
+    assert "can vote on approval" not in refusal
+    with pytest.raises(gate.GateError, match="already approved"):
+        gate.vote(conn, approval["id"], "d", True)
+    assert gate.approved_instance(conn, op, consumer="d") is not None
+
+
 def test_status_and_usability_use_the_same_requirement(quorum_store, tmp_path):
     """A non-voting operator carrying out the operation does not lower quorum.
 
