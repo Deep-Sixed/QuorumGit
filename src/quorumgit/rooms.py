@@ -43,6 +43,10 @@ class RoomError(RuntimeError):
     pass
 
 
+class ReplyClosedRoom(RoomError):
+    """The reply was refused after closing the room. Commit the closure."""
+
+
 class StaleResult(RoomError):
     """A result arrived for a delivery that is no longer claimed with that fence."""
 
@@ -813,7 +817,7 @@ def reply(
     claimed = claim(conn, name, claimed_by=f"manual:{agent}", lease_seconds=0)
     if claimed is None:
         closed = get_room(conn, name)
-        raise RoomError(f"Room {name} closed ({closed['outcome']}) before the reply.")
+        raise ReplyClosedRoom(f"Room {name} closed ({closed['outcome']}) before the reply.")
     return complete(conn, claimed["id"], claimed["fence"], body)
 
 

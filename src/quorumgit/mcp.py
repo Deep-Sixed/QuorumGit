@@ -657,7 +657,8 @@ class Server:
                 args = _check_args(name, raw)
                 data, text = TOOLS[name](ctx, args)
             except (McpError, rooms.RoomError, RegistryError) as exc:
-                conn.rollback()
+                if not isinstance(exc, rooms.ReplyClosedRoom):
+                    conn.rollback()
                 self._audit(conn, agent, name, room, "refused", str(exc))
                 return {"content": [{"type": "text", "text": str(exc)}],
                         "isError": True}

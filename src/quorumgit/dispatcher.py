@@ -237,7 +237,7 @@ class Dispatcher:
         delivery_id, fence = claimed["id"], claimed["fence"]
 
         if profile is None:
-            return self._failed(name, seat, delivery_id, fence, profile_error)
+            return self._failed(room, seat, delivery_id, fence, profile_error)
 
         # 2. INVOKE (no transaction open)
         def started(pgid: int) -> None:
@@ -252,21 +252,39 @@ class Dispatcher:
                 base_env=self.base_env,
             )
         except adapters.AdapterTimeout as exc:
-            rooms.fail(self.conn, delivery_id, fence, str(exc), uncertain=True)
+            try:
+                rooms.fail(self.conn, delivery_id, fence, str(exc), uncertain=True)
+            except rooms.StaleResult as stale:
+                # The delivery was cancelled (e.g. the room closed) while the
+                # agent ran: no owner alert, but record why the timeout was
+                # dropped, then carry on with the next room.
+                self._record_stale(room, seat, delivery_id, stale, after="timeout",
+                                   timeout_seconds=profile.timeout_seconds)
+                self.log(f"{name}: {seat['agent']} timed out after its delivery "
+                         "was cancelled; result discarded")
+                return TurnResult(name, seat["agent"], "stale", str(stale))
             self.conn.commit()
             self.log(f"{name}: {seat['agent']} timed out; turn uncertain, owner alerted")
             return TurnResult(name, seat["agent"], "uncertain", str(exc))
         except adapters.SessionLost as exc:
             rooms.reset_session(self.conn, seat["id"])
-            return self._failed(name, seat, delivery_id, fence, str(exc))
+            return self._failed(room, seat, delivery_id, fence, str(exc))
         except adapters.AdapterError as exc:
-            return self._failed(name, seat, delivery_id, fence, str(exc))
+            return self._failed(room, seat, delivery_id, fence, str(exc))
         except BaseException as exc:
             # Interrupted mid-turn (a second stop signal, Ctrl-C): the adapter
             # has killed the agent, which may already have had effects.
-            rooms.fail(self.conn, delivery_id, fence,
-                       f"dispatcher interrupted ({type(exc).__name__}); "
-                       "agent stopped mid-turn", uncertain=True)
+            try:
+                rooms.fail(self.conn, delivery_id, fence,
+                           f"dispatcher interrupted ({type(exc).__name__}); "
+                           "agent stopped mid-turn", uncertain=True)
+            except rooms.StaleResult as stale:
+                # The room closed first: nothing to mark, and the interrupt
+                # must still reach the caller as itself.
+                self._record_stale(room, seat, delivery_id, stale, after="interrupt")
+                self.log(f"{name}: interrupted; {seat['agent']}'s delivery was "
+                         "already cancelled")
+                raise exc from None
             self.conn.commit()
             self.log(f"{name}: interrupted; {seat['agent']}'s turn marked uncertain")
             raise
@@ -287,12 +305,26 @@ class Dispatcher:
         return TurnResult(name, seat["agent"], "completed",
                           done["outcome"] or done["status"])
 
-    def _failed(self, name: str, seat: dict, delivery_id: int, fence: int,
+    def _record_stale(self, room: dict, seat: dict, delivery_id: int,
+                      stale: rooms.StaleResult, *, after: str, **detail: object) -> None:
+        """Audit a failure dropped because its delivery was already cancelled."""
+        self.conn.rollback()
+        audit.record(self.conn, "room.stale_result", "room", room["id"],
+                     agent=seat["agent"],
+                     detail={"room": room["name"], "delivery_id": delivery_id,
+                             "after": after, **detail, "error": str(stale)})
+        self.conn.commit()
+
+    def _failed(self, room: dict, seat: dict, delivery_id: int, fence: int,
                 error: str) -> TurnResult:
+        name = room["name"]
         try:
             state = rooms.fail(self.conn, delivery_id, fence, error)["state"]
         except rooms.StaleResult as exc:
-            self.conn.rollback()
+            self._record_stale(room, seat, delivery_id, exc, after="failure",
+                               failure=error[:500])
+            self.log(f"{name}: {seat['agent']} failed after its delivery was "
+                     "cancelled; result discarded")
             return TurnResult(name, seat["agent"], "stale", str(exc))
         self.conn.commit()
         outcome = "retry" if state == "pending" else "failed"
