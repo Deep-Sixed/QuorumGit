@@ -207,6 +207,51 @@ def test_timeout_after_room_closes_does_not_stop_dispatcher(env, monkeypatch):
     assert event["detail"]["error"]
 
 
+@pytest.mark.parametrize("error", [
+    adapters.AdapterError("agent crashed"), adapters.SessionLost("session gone"),
+])
+def test_failure_after_room_closes_is_audited(env, monkeypatch, error):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    conn.commit()
+
+    def close_then_fail(*args, **kwargs):
+        with store.session(cfg) as other:
+            rooms.close_room(other, "r", actor=OPERATOR)
+        raise error
+
+    monkeypatch.setattr(adapters, "run", close_then_fail)
+    assert [(r.room, r.outcome) for r in _drain(cfg)] == [("r", "stale")]
+    assert rooms.alerts(conn) == []
+    stale = [e for e in audit.events(conn, limit=100)
+             if e["event_type"] == "room.stale_result"]
+    assert len(stale) == 1
+    assert stale[0]["agent"] == "alpha"
+    assert stale[0]["detail"]["after"] == "failure"
+    assert stale[0]["detail"]["failure"] == str(error)
+
+
+def test_interrupt_after_room_closes_stays_an_interrupt(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    conn.commit()
+
+    def close_then_interrupt(*args, **kwargs):
+        with store.session(cfg) as other:
+            rooms.close_room(other, "r", actor=OPERATOR)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adapters, "run", close_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _drain(cfg)
+    assert rooms.alerts(conn) == []
+    stale = [e for e in audit.events(conn, limit=100)
+             if e["event_type"] == "room.stale_result"]
+    assert [e["detail"]["after"] for e in stale] == ["interrupt"]
+    lease = conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()
+    assert lease[0] == 0
+
+
 def test_crashing_agent_is_retried_then_the_room_fails(env):
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=2)
