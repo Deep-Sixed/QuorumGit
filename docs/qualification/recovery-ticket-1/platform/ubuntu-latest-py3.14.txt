@@ -1,0 +1,45 @@
+== M0 environment
+platform: Linux-7.0.0-1024-azure-x86_64-with-glibc2.43 | python: 3.14.11
+uname: Linux runnervmee2he 7.0.0-1024-azure
+boot_id present: True | pid_max: 4194304
+os.waitid available: True | os.WNOWAIT: 16777216 | os.pidfd_open: True
+probes to try: ['waitid', 'ctypes', 'killpg']
+
+== M3 group ownership
+shim   : 2405    2404    2405 Ss
+leader : 2406    2405    2406 S
+same   : 2407    2406    2406 S
+daemon : 2409       1    2409 Ss
+leader is its own group leader: True | leader's parent is the shim: True | same-group child in leader's group: True | daemonized grandchild left the group: True | daemonized parent pid: 1
+
+== M1 lifeline closure (dispatcher SIGKILLed)
+probe=waitid: after 0.09s shim/leader/same alive=[False, False, False] | daemonized (escaped) alive=True | report: reason=lifeline-eof signals=TERM,KILL leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+probe=ctypes: after 0.09s shim/leader/same alive=[False, False, False] | daemonized (escaped) alive=True | report: reason=lifeline-eof signals=TERM,KILL leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+probe=killpg: after 2.05s shim/leader/same alive=[False, False, False] | daemonized (escaped) alive=True | report: reason=lifeline-eof signals=TERM,KILL leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+
+== M1b worker ignores SIGTERM
+after 2.05s alive=[False, False, False] | report: reason=lifeline-eof signals=TERM,KILL leader_status=9 group=signalled_while_leader_unreaped escaped_descendants=unknown
+
+== M2 deadline enforcement (dispatcher frozen with SIGSTOP, lifeline open)
+after 2.52s alive=[False, False, False] | report: reason=deadline signals=TERM,KILL leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+
+== M4 delayed reaping
+(a) leader exited, unreaped, kid still running: leader state=Z kid alive=True | {'kill(leader,0)': 'ok', 'killpg(leader,0)': 'ok', 'os.waitid(WNOWAIT|WNOHANG)': 'exited', 'ctypes waitid': 'rc=0 si_pid_matches=True'}
+(b) after SIGKILL to the group (leader still unreaped): zombie-only group: leader state=Z kid alive=False | {'kill(leader,0)': 'ok', 'killpg(leader,0)': 'ok', 'os.waitid(WNOWAIT|WNOHANG)': 'exited', 'ctypes waitid': 'rc=0 si_pid_matches=True'}
+
+== M4c PID stays pinned while the zombie is unreaped (bounded)
+zombie held: 110000 forks in 82.7s; PID 2622 handed to another process: False
+after reaping: 110000 forks in 82.8s; PID 2622 reused: False
+
+== M5 can an escaped descendant be found for REPORTING?
+ps -E shows the environment marker (same user): False
+/proc/<pid>/environ shows the marker: True
+ps lstart (start-time resolution): Thu Dec 31 18:03:13 2026
+
+== L1 Linux: process-group signal through a pidfd
+PIDFD_SIGNAL_PROCESS_GROUP accepted
+
+== cleanup evidence
+experiment processes still alive before final sweep: []
+experiment processes alive after final sweep: []
+stray experiment processes in ps: []

@@ -1,0 +1,125 @@
+# Recovery hardening, ticket 1: qualification evidence
+
+Baseline: `8dc2f03729f25d43eb4c7fcd0d404f50274463ec`.
+Design and limitations: [../../design/dispatcher-recovery.md](../../design/dispatcher-recovery.md).
+
+Ticket 1 removes unsafe recovery behaviour. It does not provide orphan
+cleanup, and nothing here qualifies a mechanism for it.
+
+## 1. Defects reproduced on the unchanged baseline
+
+The new regression tests were written before the fixes and run against the
+baseline source tree: **76 failed, 0 passed**
+([baseline-failures.txt](baseline-failures.txt)). The defect tests fail on
+the defective behaviour itself:
+
+| Defect | Test | How it fails on the baseline |
+|---|---|---|
+| F1 recovery kills by stored number | `test_recovery_does_not_kill_the_process_holding_a_stored_number` | `recovery killed an unrelated process` (a disposable bystander holding the stored number exits with SIGTERM) |
+| F1 | `test_recovery_sends_no_signal_of_any_kind` | 53 signal calls recorded, first `killpg(2000000000, SIGTERM)` |
+| F2 number carried across claims | `test_a_retry_does_not_inherit_…`, `test_a_requeued_delivery_does_not_inherit_…` | `assert 4242 is None` |
+| F3 boot guard ineffective / Linux-only | covered by F1: no guard is needed once nothing is signalled; `test_no_helper_that_signals_by_stored_number_remains` | `kill_process_group` still present |
+| F4 cancelled delivery's worker never examined | `test_recovery_reports_a_worker_whose_room_closed_after_the_dispatcher_died` (a real dispatcher is killed mid-turn, the room is closed, a new dispatcher starts) | no alert: `[] == ['uncertain']` |
+| F5 recovery aborts on a stale delivery | `test_recovery_survives_a_room_closed_while_it_runs`, `test_recovery_skips_a_claim_settled_since_it_was_listed` | `StaleResult` escapes and the dispatcher's start aborts |
+| F6 timeout path signals after reaping | `test_kill_group_never_signals_a_group_whose_leader_it_has_reaped` | `[(SIGTERM, None), (SIGKILL, -15)]`: the SIGKILL goes to the group number after its leader was reaped |
+| F6 | `test_kill_group_sends_nothing_for_a_process_already_reaped`, `test_version_probe_does_not_signal_a_process_it_has_reaped` | a reaped process's number is signalled |
+| Lease: an expired dispatcher starts an agent | `test_a_dispatcher_that_lost_its_lease_does_not_start_the_agent` and three more | `an agent was started without the lease` |
+| Recovery not crash-consistent | `test_recovery_settles_each_worker_in_one_transaction` | the turn is left `uncertain` with no alert |
+| Hooks extend the agent's deadline | `test_timeout_is_measured_from_the_start_of_the_process` | a 2 s timeout fires after 3.5 s |
+| No acknowledgement before re-queue | `test_requeue_after_unverified_cleanup_requires_acknowledgement` | `DID NOT RAISE` |
+
+## 2. Regression suite on the candidate
+
+| Platform | Result |
+|---|---|
+| Linux (local, Python 3.14.8) | 711 passed, 1 skipped (baseline: 637 passed, 1 skipped) |
+| CI: Lint, and Ubuntu / macOS / Windows × Python 3.11 / 3.14 | see the pull request's checks |
+
+Ruff, Pyright and `git diff --check` are clean. The upgrade from 014 to 015
+is tested with a turn in flight
+(`test_upgrade_from_014_carries_no_process_number_into_recovery`): the
+migration applies once, the full schema contract holds afterwards, nothing is
+backfilled from the old column, and the in-flight turn is settled as
+`unverified` without a signal.
+
+## 3. Mutation testing
+
+Each mutant removes or weakens one safety guard; the regression tests must
+then fail. **63 mutants, 63 killed, 0 survived**
+([mutation-results.txt](mutation-results.txt), which names the test that
+kills each; the script is `experiments/recovery/mutate_ticket1.py` on the
+scratch branch named in section 4). The mutants cover: recovery signalling and classification,
+identity isolation, the no-automatic-retry and acknowledgement rules, the
+three lease checks, cleanup classification, `kill_group` ordering, the
+version probe, the deadline, and every trigger and constraint added by
+migration 015.
+
+An earlier run left five survivors. Three were missing tests, now added
+(`test_recovery_skips_a_claim_settled_since_it_was_listed`, recording a
+process twice, and a late report after a successor's settlement). Two were a
+redundant clause in a trigger and a state-machine trigger that other
+constraints masked; the clause was removed and the trigger is now tested in
+isolation (`test_the_state_machine_holds_without_the_other_guards`).
+
+Not mutation-tested locally: the Windows branch of `kill_group`. It is
+exercised by the Windows CI jobs (`test_timeout_kills_the_whole_process_tree`,
+`test_a_timed_out_turn_records_what_cleanup_could_establish`,
+`test_invocation_reports_what_became_of_the_process`), and its consequence
+(an uncontained kill is `unverified`, alerts, and needs acknowledgement) is
+mutation-tested on every platform through a simulated uncontained kill.
+
+## 4. Platform feasibility experiments
+
+Disposable processes only, on GitHub-hosted runners, from the scratch branch
+`experiments/recovery-platform-feasibility` (never merged; it must be kept
+for this evidence to stay reproducible), commit
+`e2ce3263b0e5896fdf595b6320dc25459e055d4b`: scripts under
+`experiments/recovery/`, workflow `recovery-feasibility.yml`,
+[run 53012983332](https://github.com/Deep-Sixed/QuorumGit/actions/runs/53012983332)
+(6 of 6 jobs passed). Unedited outputs, including platform versions and each
+script's own cleanup check, are in [platform/](platform/). PID-cycling loops
+are bounded by count and time and ran only on these isolated runners.
+
+These experiments ask whether a mechanism is *feasible*. They do not qualify
+one for production, and no recovery signalling is enabled on any platform.
+
+### Windows (Server 2025, 10.0.26100; Python 3.11.9 and 3.14.11)
+
+| Question | Result |
+|---|---|
+| Job membership | The agent, its child, and a `DETACHED_PROCESS \| CREATE_NEW_PROCESS_GROUP` grandchild are all members of the supervisor's job. `CREATE_BREAKAWAY_FROM_JOB` is refused (error 5). |
+| Kill on close | Killing the dispatcher closes the lifeline, the supervisor exits, the only job handle closes: every member is gone within 0.1 s. |
+| Handle-bound termination | `TerminateProcess` on a held handle whose creation time was verified through that same handle ends the supervisor, and with it the job. |
+| Non-inheritance of the job handle | Required. With the job handle made inheritable, the job outlives the supervisor: all three members were still alive 10 s later. |
+| Nested jobs | The runner already runs inside a job; creating and assigning a nested kill-on-close job succeeded. |
+| PID pinned by a handle | Yes: no reuse in 3,000 spawns while a handle was open. After closing it the number was reused within 239 and 456 spawns (under a second). **Windows recycles numbers quickly.** |
+| Does `taskkill /T` follow a recycled parent number? | No, in 2 of 2 trials: an orphan whose recorded parent number had been recycled to an unrelated process survived `taskkill /F /T` on that process. |
+
+On the last row: the tree walk did not follow a stale parent link here. That
+is evidence about which processes `taskkill` selects, not about how it ends
+them; it cannot be shown to bind its kills to handles it verified, so ticket
+1 does not rely on it (limitation 4 in the design note).
+
+### macOS (26.7.3, arm64; Python 3.11.9 without `os.waitid`, 3.14.11 with)
+
+| Question | Result |
+|---|---|
+| Lifeline closure | With the dispatcher killed, the supervisor sees end-of-file and kills the agent's group while holding the agent unreaped: all gone within 0.11–0.23 s. |
+| Deadline enforcement | With the dispatcher frozen (SIGSTOP) and the lifeline still open, the supervisor's own deadline (3 s after launch) ends the agent: gone 2.5 s after the freeze. An agent that ignores SIGTERM is killed after the 2 s grace period. |
+| Group ownership | The agent leads its own group; a same-group child stays in it; a daemonized grandchild leaves it (new session, parent 1). |
+| Delayed reaping | An exited, unreaped leader keeps its number: not handed out in 56,176 forks (90 s); reused after reaping within 41,234 forks on one run. `killpg(leader, 0)` succeeds while a group member runs and returns EPERM once only zombies remain; `waitid(WNOWAIT)` reports the exit without collecting (through `os.waitid` on 3.14, through libc on 3.11). |
+| Escaped descendants | The daemonized grandchild survives the group kill, and the supervisor reports `escaped_descendants=unknown` rather than claiming completion. `ps -E` shows an environment marker for same-user processes, which could support report-only detection. |
+
+The Linux runs (kernel 7.0, Python 3.11 and 3.14) repeat the same script as a
+control: same results, except that `killpg(leader, 0)` succeeds for a
+zombie-only group, and the marker is visible through `/proc/<pid>/environ`
+rather than `ps -E`.
+
+## 5. What is not qualified
+
+- Any mechanism that terminates a process the dispatcher did not start
+  itself. Recovery signalling is off on Linux, macOS and Windows.
+- Windows descendant cleanup, in any path.
+- Detection or reporting of descendants that leave the agent's process group.
+- Behaviour under a real production workload: everything above used fake
+  agents and disposable processes.

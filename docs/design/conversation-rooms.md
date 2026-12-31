@@ -117,7 +117,7 @@ room_deliveries(id, room_id, participant_id, state CHECK IN
                 attempts INTEGER NOT NULL DEFAULT 0,
                 delivered_through_message_id NULL,      -- delta captured at claim
                 lease_expires_at NULL, claimed_by TEXT NULL,   -- dispatcher instance id
-                worker_pgid NULL,
+                worker_pgid NULL,                       -- retired by migration 015; never read
                 result_message_id NULL → room_messages, error TEXT NULL,
                 created_at, updated_at)
   -- at most one live (pending/claimed/uncertain) delivery per room (partial UNIQUE)
@@ -153,9 +153,11 @@ an agent runs.
 ```
 startup:
   acquire dispatcher_leases['main'] (BEGIN IMMEDIATE; refuse if held & unexpired)
-  recover(): for each delivery in state 'claimed' whose lease expired
-             → ensure its process group is gone (kill, wait), then mark it
-               'uncertain' (see below). Never silently re-run.
+  recover(): for each worker record the previous holder left unsettled, and
+             each delivery it left 'claimed'
+             → mark the delivery 'uncertain', record the worker's cleanup as
+               'unverified', alert the owner. No signal is sent (see
+               dispatcher-recovery.md). Never silently re-run.
 
 loop:
   1. CLAIM   (one short transaction)
@@ -195,10 +197,16 @@ Why these rules (all raised and agreed in the proof-of-concept discussion):
   already have had external effects. In talk rooms those are limited by the
   read-only adapter flags (§8), so the owner can re-queue with one command; in
   future work rooms this state is where reconciliation happens.
-- **Kill before reassign.** The fence protects the store, not the outside
-  world. The dispatcher records the worker's process group and terminates it
-  (and confirms exit) before marking a delivery `uncertain` or re-queuing it,
-  including during startup recovery.
+- **Stop before reassign, but only what you own.** The fence protects the
+  store, not the outside world. A dispatcher stops the agent it started
+  itself (it still holds the process, so the kill cannot land elsewhere)
+  before marking a delivery `uncertain`. Startup recovery is different: the
+  previous dispatcher's agent is known only as a number in the store, which
+  may since have been given to an unrelated process. Recovery therefore
+  signals nothing, records the cleanup as `unverified`, and a re-queue then
+  needs the owner's explicit acknowledgement. Superseded text: this section
+  originally said recovery kills the recorded process group; see
+  [dispatcher-recovery.md](dispatcher-recovery.md) for why it no longer does.
 - **One dispatcher at a time** via `dispatcher_leases` (milestone 3). SQLite serializes
   writers anyway; the lease prevents two dispatchers from both believing they
   own an expired claim.
@@ -345,7 +353,7 @@ quorumgit room create <name> --topic <text> --seat <agent>:<profile> ... [--max-
 quorumgit room post <name> <text>            # owner message; starts or resumes the room
 quorumgit room show <name> [--follow]        # transcript, statuses, deliveries
 quorumgit room list
-quorumgit room requeue <name>                # re-queue an 'uncertain' delivery
+quorumgit room requeue <name> [--acknowledge-unverified-cleanup]   # re-queue an 'uncertain' delivery
 quorumgit room close <name>
 quorumgit dispatch [--once] [--poll-seconds 2]
 ```
