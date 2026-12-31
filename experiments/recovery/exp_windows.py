@@ -130,29 +130,41 @@ def e5():
     print(f"after closing the handle: {n} spawns in {secs}s; PID reused: {bool(hit)}")
 
 
+def parent_pid(pid):
+    ps = ["powershell", "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').ParentProcessId"]
+    return subprocess.run(ps, capture_output=True, text=True).stdout.strip()
+
+
 def e7():
     # A spawns C (detached, long-lived) and exits; no handle to A is kept, so A's PID is free.
+    # Nothing else is started between freeing A's PID and the spawn cycle, so a helper
+    # process (PowerShell, the WMI provider host) cannot take the number first.
     code = ("import subprocess, sys\n"
             "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)', 'QG-EXP-ORPHAN'],"
             " creationflags=0x8 | 0x200, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "print(c.pid)\n")
-    a = subprocess.Popen([PY, "-c", code], stdout=subprocess.PIPE, text=True)
-    c_pid = int(a.stdout.read().strip()); a.wait(); a_pid = a.pid; a._handle.Close()
-    hold(c_pid)
-    ps = ["powershell", "-NoProfile", "-Command", f"(Get-CimInstance Win32_Process -Filter 'ProcessId={c_pid}').ParentProcessId"]
-    print("orphan C:", c_pid, "| recorded parent:", subprocess.run(ps, capture_output=True, text=True).stdout.strip(), "| A was:", a_pid)
-    n, secs, b = spawn_cycle(a_pid, 4000, 90, keep_if_match=True)
-    if b is None:
-        print(f"INCONCLUSIVE: PID {a_pid} was not reused within {n} spawns / {secs}s")
-    else:
-        print(f"PID {a_pid} reused by an unrelated process after {n} spawns / {secs}s; C alive: {is_alive(c_pid)}")
+    for attempt in (1, 2, 3):
+        a = subprocess.Popen([PY, "-c", code], stdout=subprocess.PIPE, text=True)
+        c_pid = int(a.stdout.read().strip()); a.wait(); a_pid = a.pid; a.stdout.close(); a._handle.Close()
+        hold(c_pid)
+        n, secs, b = spawn_cycle(a_pid, 6000, 120, keep_if_match=True)
+        if b is None:
+            print(f"attempt {attempt}: INCONCLUSIVE: PID {a_pid} was not reused within {n} spawns / {secs}s")
+            terminate_held([c_pid])
+            continue
+        hold(b.pid)
+        print(f"attempt {attempt}: PID {a_pid} reused by an unrelated process B after {n} spawns / {secs}s; C alive: {is_alive(c_pid)}")
+        print("orphan C:", c_pid, "| C's recorded parent PID:", parent_pid(c_pid), "| A was:", a_pid, "| B is:", b.pid)
+        print("creation times (100ns ticks): C =", w.creation_time(HELD[c_pid]), "| B =", w.creation_time(HELD[b.pid]),
+              "| C created before its apparent parent B:", w.creation_time(HELD[c_pid]) < w.creation_time(HELD[b.pid]))
         out = subprocess.run(["taskkill", "/F", "/T", "/PID", str(b.pid)], capture_output=True, text=True)
-        print("taskkill /F /T on the unrelated process:", out.stdout.strip().replace("\r\n", " | ")[:300])
+        print("taskkill /F /T on the unrelated process B:", (out.stdout + out.stderr).strip().replace("\r\n", " | ")[:400])
         time.sleep(2)
-        print("C (whose recorded parent PID was recycled) alive after taskkill /T:", is_alive(c_pid))
+        print("C (whose recorded parent PID was recycled) alive after taskkill /T on B:", is_alive(c_pid))
         if b.poll() is None:
             b.kill()
-    terminate_held([c_pid])
+        terminate_held([c_pid])
+        break
 
 
 def final():
