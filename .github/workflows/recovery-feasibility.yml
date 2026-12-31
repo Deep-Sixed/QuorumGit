@@ -1,0 +1,56 @@
+# Scratch workflow: platform feasibility experiments for dispatcher recovery
+# hardening. Lives only on the experiments branch; never merged.
+name: Recovery feasibility (scratch)
+
+on:
+  push:
+    branches:
+      - experiments/recovery-platform-feasibility
+
+permissions:
+  contents: read
+
+jobs:
+  posix:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Experiments
+        run: python -u experiments/recovery/exp_posix.py 2>&1 | tee output.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: output-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: output.txt
+
+  windows:
+    name: windows-latest / Python ${{ matrix.python-version }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Experiments
+        shell: bash
+        run: python -u experiments/recovery/exp_windows.py 2>&1 | tee output.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: output-windows-latest-py${{ matrix.python-version }}
+          path: output.txt
