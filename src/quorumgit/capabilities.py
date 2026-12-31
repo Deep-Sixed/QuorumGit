@@ -538,36 +538,43 @@ def cli_version(
         t_err.start()
         deadline = time.monotonic() + timeout
         try:
-            returncode = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            # Where the platform allows, the process is left uncollected while
+            # its output and its process group are checked: only an unreaped
+            # process pins the group number kill_group signals.
+            exited = adapters.wait_unreaped(proc, max(0.0, deadline - time.monotonic()))
+            if not exited:
+                adapters.kill_group(proc)
+                t_out.join(timeout=2)
+                t_err.join(timeout=2)
+                _note(f"cli_version: version_command timed out after {timeout}s")
+                return _unavailable()
             t_out.join(timeout=max(0.0, deadline - time.monotonic()))
             t_err.join(timeout=max(0.0, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            adapters.kill_group(proc)
-            t_out.join(timeout=2)
-            t_err.join(timeout=2)
-            _note(f"cli_version: version_command timed out after {timeout}s")
-            return _unavailable()
         except BaseException:
             adapters.kill_group(proc)
             t_out.join(timeout=2)
             t_err.join(timeout=2)
             raise
         if t_out.is_alive() or t_err.is_alive():
-            adapters.kill_group(proc)
+            contained = adapters.kill_group(proc)
+            proc.wait()
             t_out.join(timeout=0.2)
             t_err.join(timeout=0.2)
             _note(
                 f"cli_version: version_command timed out after {timeout}s "
-                "(stream held open by descendant)"
+                "(stream held open by descendant"
+                + ("" if contained else "; the descendant was not stopped") + ")"
             )
             return _unavailable()
-        if sys.platform != "win32":
+        if sys.platform != "win32" and proc.returncode is None:
+            # Still uncollected, so the group number is still this process's.
             try:
                 os.killpg(proc.pid, 0)
             except (ProcessLookupError, PermissionError):
                 pass
             else:
                 adapters.kill_group(proc)
+        returncode = proc.wait()
     finally:
         if temp_cwd is not None:
             import shutil
