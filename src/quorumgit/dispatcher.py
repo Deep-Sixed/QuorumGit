@@ -176,13 +176,23 @@ def cleanup_of(track: adapters.Invocation) -> tuple[str, str, dict[str, Any]]:
     if not track.reaped:
         return "unverified", "not_reaped", {
             "limitation": "the agent process was not collected by this dispatcher"}
-    if not track.terminated:
-        return "complete", "exited", {}
+    reason = "terminated" if track.terminated else "exited"
     if track.contained:
-        return "complete", "terminated", {}
-    return "unverified", "terminated", {
-        "limitation": "only the agent process itself was stopped; its descendants "
-                      "cannot be safely identified here and may still be running"}
+        return "complete", reason, {}
+    if track.terminated:
+        return "unverified", reason, {
+            "limitation": "the agent's process group could not be stopped while "
+                          "known to be the agent's; its descendants, and where "
+                          "nothing could be signalled the agent itself, may "
+                          "still be running"}
+    if track.unchecked:
+        # Windows: the agent exited by itself and nothing can be said about
+        # what it started. Recorded so the record does not claim a check.
+        return "complete", reason, {"descendants": "not_checked"}
+    return "unverified", reason, {
+        "limitation": "the agent exited, but its process group could not be "
+                      "checked or stopped while known to be the agent's; what "
+                      "it started may still be running"}
 
 
 def room_workdir(cfg: Config, room_id: int) -> Path:
@@ -562,9 +572,19 @@ class Dispatcher:
 
         # 3. FINALIZE
         try:
-            end()
+            cleanup = end()
             done = rooms.complete(self.conn, delivery_id, fence, result.text,
                                   native_session=result.native_session)
+            if cleanup == "unverified":
+                # The reply stands, but what the agent started may still be
+                # running beside whatever is started next: the owner hears.
+                rooms.recovery_alert(self.conn, name, {
+                    "delivery": delivery_id, "agent": seat["agent"],
+                    "error": "the agent replied and exited, but its process "
+                             "group could not be checked or stopped safely; "
+                             "what it started may still be running.",
+                    "cleanup": cleanup, "worker": worker["id"],
+                    "delivery_state": "completed"})
         except rooms.StaleResult as exc:
             self._record_stale(room, seat, delivery_id, exc, after="reply", end=end)
             return TurnResult(name, seat["agent"], "stale", str(exc))

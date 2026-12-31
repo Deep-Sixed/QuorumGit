@@ -113,6 +113,8 @@ import hashlib
 import json
 import os
 import re
+import select
+import selectors
 import shutil
 import signal
 import stat
@@ -1727,8 +1729,12 @@ class Invocation:
     ``pid``       the process, once it exists.
     ``reaped``    ``run`` collected its exit status.
     ``terminated``  ``run`` had to stop it (timeout or interruption).
-    ``contained``   only meaningful when ``terminated``: the return value of
-                  ``kill_group``.
+    ``contained``   the return value of ``kill_group``: the agent's whole
+                  process group was stopped while its number was known to be
+                  the agent's. ``run`` asks for this on every path, including
+                  an agent that exited by itself.
+    ``unchecked``   the agent exited by itself on a platform (Windows) where
+                  nothing can be said about what it left running.
     """
 
     stage: str = "not_started"
@@ -1736,6 +1742,7 @@ class Invocation:
     reaped: bool = False
     terminated: bool = False
     contained: bool = False
+    unchecked: bool = False
 
 
 def process_start_time(pid: int) -> str | None:
@@ -1946,6 +1953,72 @@ def wait_unreaped(proc: subprocess.Popen, timeout: float) -> bool:
     return True
 
 
+# As subprocess does: poll where there is one, and never more than the pipe
+# is guaranteed to take without blocking.
+_Selector = getattr(selectors, "PollSelector", selectors.SelectSelector)
+_PIPE_BUF = getattr(select, "PIPE_BUF", 512)
+
+
+def _close(*streams: Any) -> None:
+    for stream in streams:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _exchange(proc: subprocess.Popen[bytes], data: bytes,
+              timeout: float) -> tuple[bytes, bytes]:
+    """Send ``data`` to the process, read its output until both streams end,
+    and wait for it to exit: ``Popen.communicate``, except that on POSIX the
+    exited process is left uncollected.
+
+    ``communicate`` collects the process, after which nothing can be said, or
+    safely done, about what it left running in its process group. Raises
+    ``subprocess.TimeoutExpired`` like ``communicate``.
+    """
+    if sys.platform == "win32":
+        return proc.communicate(data, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    late = subprocess.TimeoutExpired(proc.args, timeout)
+    stdin, stdout, stderr = proc.stdin, proc.stdout, proc.stderr
+    assert stdin is not None and stdout is not None and stderr is not None
+    received: dict[Any, list[bytes]] = {stdout: [], stderr: []}
+    pending = memoryview(data)
+    try:
+        with _Selector() as selector:
+            if pending:
+                selector.register(stdin, selectors.EVENT_WRITE)
+            else:
+                _close(stdin)
+            selector.register(stdout, selectors.EVENT_READ)
+            selector.register(stderr, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise late
+                for key, _ in selector.select(remaining):
+                    if key.fileobj is stdin:
+                        try:
+                            pending = pending[os.write(key.fd, pending[:_PIPE_BUF]):]
+                        except BrokenPipeError:
+                            pending = pending[:0]  # it stopped reading
+                        if not pending:
+                            selector.unregister(stdin)
+                            _close(stdin)
+                        continue
+                    chunk = os.read(key.fd, 32768)
+                    if chunk:
+                        received[key.fileobj].append(chunk)
+                    else:
+                        selector.unregister(key.fileobj)
+        if not wait_unreaped(proc, deadline - time.monotonic()):
+            raise late
+    finally:
+        _close(stdin, stdout, stderr)
+    return b"".join(received[stdout]), b"".join(received[stderr])
+
+
 def run(
     profile: Profile,
     prompt: str,
@@ -2013,8 +2086,7 @@ def run(
             # Measured from the start of the process: nothing done between
             # starting it and waiting for it can extend its deadline.
             remaining = profile.timeout_seconds - (time.monotonic() - started)
-            out, err = proc.communicate(prompt.encode("utf-8"),
-                                        timeout=max(0.0, remaining))
+            out, err = _exchange(proc, prompt.encode("utf-8"), max(0.0, remaining))
         except subprocess.TimeoutExpired:
             track.terminated = True
             track.contained = kill_group(proc)
@@ -2042,7 +2114,25 @@ def run(
             track.contained = kill_group(proc)
             track.reaped = proc.returncode is not None
             raise
+        status_lost = False
+        if sys.platform == "win32":
+            track.unchecked = True
+        else:
+            # Collected by something other than this call: Popen will report
+            # an exit status of 0 for it, whatever it really was.
+            status_lost = proc.returncode is None and _peek(proc) == _LOST
+            # The agent has exited and is still uncollected, so its group
+            # number is still its own: stop whatever it left running there
+            # before anything else is started.
+            track.contained = kill_group(proc)
+        if proc.returncode is None:
+            proc.wait()  # it has exited; this only collects it
         track.reaped = True
+        if status_lost:
+            raise InvocationFailed(
+                f"{profile.name}: the exit status of process {proc.pid} could not "
+                "be collected, so its output is not trusted and what it started "
+                "could not be checked.")
         stdout = out.decode("utf-8", errors="replace")
         stderr = err.decode("utf-8", errors="replace")
         if proc.returncode != 0:
