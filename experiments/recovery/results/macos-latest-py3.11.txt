@@ -1,0 +1,44 @@
+== M0 environment
+platform: macOS-26.7.3-arm64-arm-64bit | python: 3.11.9
+uname: Darwin sat12-dp148-8f9337df-a6a4-43db-b478-cac014e96b55-DAA1BC2EC329.local 25.6.0
+mac_ver: 26.7.3
+kern.boottime: { sec = 1798739941, usec = 0 } Thu Dec 31 17:59:01 2026
+kern.bootsessionuuid present: True
+kern.maxproc: 2000
+IOPlatformUUID present: True
+os.waitid available: False | os.WNOWAIT: 32 | os.pidfd_open: False
+probes to try: ['ctypes', 'killpg']
+
+== M3 group ownership
+shim   : 1185  1184  1185 S<s
+leader : 1186  1185  1186 S<
+same   : 1187  1186  1186 S<
+daemon : 1189     1  1189 S<s
+leader is its own group leader: True | leader's parent is the shim: True | same-group child in leader's group: True | daemonized grandchild left the group: True | daemonized parent pid: 1
+
+== M1 lifeline closure (dispatcher SIGKILLed)
+probe=ctypes: after 0.23s shim/leader/same alive=[False, False, False] | daemonized (escaped) alive=True | report: reason=lifeline-eof signals=TERM,KILL:PermissionError leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+probe=killpg: after 0.19s shim/leader/same alive=[False, False, False] | daemonized (escaped) alive=True | report: reason=lifeline-eof signals=TERM,KILL:PermissionError leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+
+== M1b worker ignores SIGTERM
+after 2.10s alive=[False, False, False] | report: reason=lifeline-eof signals=TERM,KILL leader_status=9 group=signalled_while_leader_unreaped escaped_descendants=unknown
+
+== M2 deadline enforcement (dispatcher frozen with SIGSTOP, lifeline open)
+after 2.48s alive=[False, False, False] | report: reason=deadline signals=TERM,KILL:PermissionError leader_status=15 group=signalled_while_leader_unreaped escaped_descendants=unknown
+
+== M4 delayed reaping
+(a) leader exited, unreaped, kid still running: leader state=Z kid alive=True | {'kill(leader,0)': 'ok', 'killpg(leader,0)': 'ok', 'ctypes waitid': 'rc=0 si_pid_matches=True'}
+(b) after SIGKILL to the group (leader still unreaped): zombie-only group: leader state=Z kid alive=False | {'kill(leader,0)': 'ok', 'killpg(leader,0)': 'PermissionError', 'ctypes waitid': 'rc=0 si_pid_matches=True'}
+
+== M4c PID stays pinned while the zombie is unreaped (bounded)
+zombie held: 56176 forks in 90.0s; PID 1374 handed to another process: False
+after reaping: 41234 forks in 59.4s; PID 1374 reused: True
+
+== M5 can an escaped descendant be found for REPORTING?
+ps -E shows the environment marker (same user): True
+ps lstart (start-time resolution): Thu Dec 31 18:02:54 2026
+
+== cleanup evidence
+experiment processes still alive before final sweep: []
+experiment processes alive after final sweep: []
+stray experiment processes in ps: []
