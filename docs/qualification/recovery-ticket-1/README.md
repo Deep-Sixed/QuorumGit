@@ -158,6 +158,13 @@ tell if a fix loses them (a reaped process whose number is a child again;
 the version probe stopping what its command leaves behind; an agent that
 closes its streams and keeps running still times out).
 
+One of the new tests was corrected after its first CI run (`c5e1371`, test
+only). `test_a_child_lost_as_the_final_signal_is_sent_is_not_reported_contained`
+simulates the child being collected by other code around the final signal;
+on macOS its stand-in raised before doing so, because macOS refuses a signal
+to a group whose only member has exited, so the situation never arose there.
+The two mutants that test and its neighbour kill were re-run afterwards.
+
 One existing test changed meaning.
 `test_recovery_skips_a_claim_settled_since_it_was_listed` had a second
 dispatcher recover without holding the lease, which is exactly what F9
