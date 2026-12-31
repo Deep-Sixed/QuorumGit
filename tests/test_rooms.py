@@ -378,6 +378,38 @@ def _cli(cfg, *args: str, agent: str | None = None, stdin: str | None = None):
     )
 
 
+def test_cli_late_reply_refuses_and_persists_closure(committed_conn, cfg):
+    name = _start(committed_conn)
+    committed_conn.execute("UPDATE rooms SET deadline_at = unixepoch() - 1 WHERE name = ?",
+                          (name,))
+    committed_conn.commit()
+
+    reply = _cli(cfg, "room", "reply", name, f"too late\n{OK}", agent="alpha")
+    assert reply.returncode == 1
+    assert "closed (turn_limit) before the reply" in reply.stderr
+    view = rooms.show(committed_conn, name)
+    assert (view["room"]["status"], view["room"]["outcome"]) == ("closed", "turn_limit")
+    assert view["live_delivery"] is None
+    assert [message for message in view["messages"] if message["turn"]] == []
+
+
+def test_cli_late_reply_after_turn_limit_refuses_and_persists_closure(committed_conn, cfg):
+    name = _start(committed_conn)
+    committed_conn.execute("UPDATE rooms SET turns_reserved = max_turns WHERE name = ?",
+                          (name,))
+    committed_conn.commit()
+
+    reply = _cli(cfg, "room", "reply", name, f"too late\n{OK}", agent="alpha")
+    assert reply.returncode == 1
+    assert "closed (turn_limit) before the reply" in reply.stderr
+    view = rooms.show(committed_conn, name)
+    assert (view["room"]["status"], view["room"]["outcome"]) == ("closed", "turn_limit")
+    assert "reason" not in view["room"]["outcome_detail"]  # the turn limit, not a deadline
+    assert view["live_delivery"] is None
+    assert [message for message in view["messages"] if message["turn"]] == []
+    assert rooms.alerts(committed_conn) == []
+
+
 def test_cli_room_round_trip(committed_conn, cfg):
     for agent in ("cli-owner", "cli-a", "cli-b"):
         ensure_agent(committed_conn, agent)

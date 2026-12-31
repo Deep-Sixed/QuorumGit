@@ -874,7 +874,11 @@ def cmd_room_post(args, cfg) -> int:
 
 def cmd_room_reply(args, cfg) -> int:
     with store.session(cfg) as conn:
-        result = rooms.reply(conn, args.name, _body(args.text), agent=_agent(args, cfg))
+        try:
+            result = rooms.reply(conn, args.name, _body(args.text), agent=_agent(args, cfg))
+        except rooms.ReplyClosedRoom:
+            conn.commit()
+            raise
         conn.commit()
     print(f"turn {result['turn']} recorded ({result['status']})"
           + (f"; room closed: {result['outcome']}" if result["outcome"] else ""))

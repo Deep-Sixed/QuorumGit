@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from quorumgit import adapters, dispatcher, registry, rooms, store
+from quorumgit import adapters, audit, dispatcher, registry, rooms, store
 from quorumgit.config import Config
 
 FAKE = str(Path(__file__).with_name("fake_agent.py"))
@@ -170,6 +170,204 @@ def test_timeout_makes_the_turn_uncertain_alerts_and_never_retries(env):
     assert live is not None and live["state"] == "pending"
 
 
+def test_timeout_after_room_closes_does_not_stop_dispatcher(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONSENSUS"}, timeout=2)
+    rooms.create_room(conn, "next", "Next queued room", owner=OPERATOR,
+                      seats=[("beta", "beta"), ("alpha", "manual")])
+    rooms.post(conn, "next", "Process this after the closed room", author=OPERATOR)
+    conn.commit()
+    real_run = adapters.run
+
+    def close_on_start(profile, *args, on_start, **kwargs):
+        def started(pgid):
+            on_start(pgid)
+            with store.session(cfg) as other:
+                rooms.close_room(other, "r", actor=OPERATOR)
+
+        return real_run(profile, *args,
+                        on_start=started if profile.name == "alpha" else on_start, **kwargs)
+
+    monkeypatch.setattr(adapters, "run", close_on_start)
+    results = _drain(cfg)
+    assert [(r.room, r.outcome) for r in results] == [
+        ("r", "stale"), ("next", "completed"),
+    ]
+    assert _room_state(cfg)["room"]["outcome"] == "closed_by_owner"
+    assert rooms.alerts(conn) == []
+    stale = [e for e in audit.events(conn, limit=100)
+             if e["event_type"] == "room.stale_result"]
+    assert len(stale) == 1
+    event = stale[0]
+    assert event["agent"] == "alpha"
+    assert event["detail"]["room"] == "r"
+    assert event["detail"]["after"] == "timeout"
+    assert isinstance(event["detail"]["delivery_id"], int)
+    assert event["detail"]["timeout_seconds"] == 2
+    assert event["detail"]["error"]
+
+
+@pytest.mark.parametrize("error", [
+    adapters.AdapterError("agent crashed"), adapters.SessionLost("session gone"),
+])
+def test_failure_after_room_closes_is_audited(env, monkeypatch, error):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    conn.commit()
+
+    def close_then_fail(*args, **kwargs):
+        with store.session(cfg) as other:
+            rooms.close_room(other, "r", actor=OPERATOR)
+        raise error
+
+    monkeypatch.setattr(adapters, "run", close_then_fail)
+    assert [(r.room, r.outcome) for r in _drain(cfg)] == [("r", "stale")]
+    assert rooms.alerts(conn) == []
+    stale = [e for e in audit.events(conn, limit=100)
+             if e["event_type"] == "room.stale_result"]
+    assert len(stale) == 1
+    assert stale[0]["agent"] == "alpha"
+    assert stale[0]["detail"]["after"] == "failure"
+    assert stale[0]["detail"]["failure"] == str(error)
+
+
+def test_interrupt_after_room_closes_stays_an_interrupt(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    conn.commit()
+
+    def close_then_interrupt(*args, **kwargs):
+        with store.session(cfg) as other:
+            rooms.close_room(other, "r", actor=OPERATOR)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(adapters, "run", close_then_interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        _drain(cfg)
+    assert rooms.alerts(conn) == []
+    stale = [e for e in audit.events(conn, limit=100)
+             if e["event_type"] == "room.stale_result"]
+    assert [e["detail"]["after"] for e in stale] == ["interrupt"]
+    lease = conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()
+    assert lease[0] == 0
+
+
+def _stale_events(conn) -> list[dict]:
+    return [e for e in audit.events(conn, limit=200)
+            if e["event_type"] == "room.stale_result"]
+
+
+def _close_room_when_worker_starts(monkeypatch, cfg: Config, *, agent: str = "alpha",
+                                   call: int = 1) -> None:
+    """Close room r from another connection as ``agent``'s call-th worker starts."""
+    real_run = adapters.run
+    calls = {"n": 0}
+
+    def run(profile, *args, on_start, **kwargs):
+        hit = False
+        if profile.name == agent:
+            calls["n"] += 1
+            hit = calls["n"] == call
+
+        def started(pgid):
+            on_start(pgid)
+            with store.session(cfg) as other:
+                rooms.close_room(other, "r", actor=OPERATOR)
+
+        return real_run(profile, *args, on_start=started if hit else on_start, **kwargs)
+
+    monkeypatch.setattr(adapters, "run", run)
+
+
+def test_real_crash_after_room_closes_is_dropped_without_retry_or_alert(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=3)
+    _close_room_when_worker_starts(monkeypatch, cfg)
+    results = _drain(cfg)
+    assert [(r.room, r.agent, r.outcome) for r in results] == [("r", "alpha", "stale")]
+    view = _room_state(cfg)
+    assert view["room"]["outcome"] == "closed_by_owner"
+    assert [m for m in view["messages"] if m["turn"]] == []
+    assert rooms.alerts(conn) == []
+    assert [e for e in audit.events(conn, limit=200)
+            if e["event_type"] == "room.delivery_failed"] == []
+    stale = _stale_events(conn)
+    assert len(stale) == 1
+    assert stale[0]["agent"] == "alpha"
+    assert stale[0]["detail"]["after"] == "failure"
+    assert "exited 3" in stale[0]["detail"]["failure"]
+    assert not (prompts / "alpha-2.txt").exists()  # closed: the crash is not retried
+
+
+def test_real_lost_session_after_room_closes_is_dropped_and_audited(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE,LOST", "beta": "CONTINUE"})
+    _close_room_when_worker_starts(monkeypatch, cfg, call=2)
+    results = _drain(cfg)
+    assert [(r.agent, r.outcome) for r in results] == [
+        ("alpha", "completed"), ("beta", "completed"), ("alpha", "stale"),
+    ]
+    view = _room_state(cfg)
+    assert view["room"]["outcome"] == "closed_by_owner"
+    assert [m["turn"] for m in view["messages"] if m["turn"]] == [1, 2]
+    assert rooms.alerts(conn) == []
+    stale = _stale_events(conn)
+    assert len(stale) == 1
+    assert stale[0]["agent"] == "alpha"
+    assert stale[0]["detail"]["after"] == "failure"
+    assert "no longer exists" in stale[0]["detail"]["failure"]
+    assert not (prompts / "alpha-3.txt").exists()  # closed: no fresh-session retry
+
+
+def test_systemexit_after_room_closes_stays_a_systemexit(env, monkeypatch):
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    conn.commit()
+
+    def close_then_exit(*args, **kwargs):
+        with store.session(cfg) as other:
+            rooms.close_room(other, "r", actor=OPERATOR)
+        raise SystemExit(7)
+
+    monkeypatch.setattr(adapters, "run", close_then_exit)
+    with pytest.raises(SystemExit) as raised:
+        _drain(cfg)
+    assert raised.value.code == 7
+    assert rooms.alerts(conn) == []
+    assert [e["detail"]["after"] for e in _stale_events(conn)] == ["interrupt"]
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+
+
+def test_timeout_on_a_delivery_settled_elsewhere_is_dropped_and_audited(env, monkeypatch):
+    """Stale for a reason other than closure: another holder marked it uncertain."""
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONTINUE"}, timeout=2)
+    real_run = adapters.run
+
+    def settle_on_start(profile, *args, on_start, **kwargs):
+        def started(pgid):
+            on_start(pgid)
+            with store.session(cfg) as other:
+                row = other.execute(
+                    "SELECT id, fence FROM room_deliveries WHERE state = 'claimed'"
+                ).fetchone()
+                rooms.fail(other, row[0], row[1], "settled elsewhere", uncertain=True)
+
+        return real_run(profile, *args, on_start=started, **kwargs)
+
+    monkeypatch.setattr(adapters, "run", settle_on_start)
+    assert [(r.agent, r.outcome) for r in _drain(cfg)] == [("alpha", "stale")]
+    view = _room_state(cfg)
+    assert view["room"]["status"] == "running"
+    assert view["live_delivery"]["state"] == "uncertain"
+    assert view["live_delivery"]["error"] == "settled elsewhere"  # not overwritten
+    assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]  # no second alert
+    stale = _stale_events(conn)
+    assert len(stale) == 1
+    assert stale[0]["detail"]["after"] == "timeout"
+    assert "uncertain" in stale[0]["detail"]["error"]
+
+
 def test_crashing_agent_is_retried_then_the_room_fails(env):
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=2)
@@ -178,6 +376,15 @@ def test_crashing_agent_is_retried_then_the_room_fails(env):
     room = _room_state(cfg)["room"]
     assert room["outcome"] == "failed"
     assert room["turns_reserved"] == 1  # a retry does not spend another turn
+    assert [a["kind"] for a in rooms.alerts(conn)] == ["failed"]
+
+
+def test_failures_in_an_open_room_write_no_stale_event(env):
+    """Control: with the room still open, a crash retries, fails and alerts as before."""
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=2)
+    assert [r.outcome for r in _drain(cfg)] == ["retry", "failed"]
+    assert _stale_events(conn) == []
     assert [a["kind"] for a in rooms.alerts(conn)] == ["failed"]
 
 
@@ -447,6 +654,87 @@ def test_second_sigterm_interrupts_kills_the_agent_and_marks_uncertain(env):
                         (live["id"],)).fetchone()[0]
     assert pgid and not _alive(pgid)
     assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+
+
+def _wait_until(check, timeout: float = 30) -> None:
+    deadline = time.monotonic() + timeout
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert check(), "condition never became true"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stop signals")
+def test_second_sigterm_after_room_closes_exits_as_interrupted(env):
+    import signal
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONTINUE"})
+
+    def pgid_recorded():
+        return conn.execute("SELECT worker_pgid FROM room_deliveries").fetchone()[0]
+
+    proc = _start_cli_dispatcher(cfg)
+    try:
+        _wait_for(prompts / "alpha-1.txt")
+        _wait_until(pgid_recorded)
+        pgid = pgid_recorded()
+        closed = subprocess.run(
+            [sys.executable, "-m", "quorumgit", "room", "close", "r", "--agent", OPERATOR],
+            env={**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)},
+            capture_output=True, text=True, check=False,
+        )
+        assert closed.returncode == 0, closed.stderr
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.3)
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 130, out
+    assert "[dispatch] interrupted" in out
+    assert "ERROR" not in out and "Traceback" not in out
+    assert not _alive(pgid)
+    assert _room_state(cfg)["room"]["outcome"] == "closed_by_owner"
+    assert rooms.alerts(conn) == []
+    assert [e["detail"]["after"] for e in _stale_events(conn)] == ["interrupt"]
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX stop signals")
+def test_cli_dispatcher_keeps_serving_after_a_timeout_in_a_closed_room(env):
+    import signal
+    cfg, conn, prompts = env
+    _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONSENSUS"}, timeout=3)
+
+    def next_turn_recorded():
+        return [m["turn"] for m in rooms.show(conn, "next")["messages"] if m["turn"]] == [1]
+
+    proc = _start_cli_dispatcher(cfg)
+    try:
+        _wait_for(prompts / "alpha-1.txt")
+        rooms.close_room(conn, "r", actor=OPERATOR)
+        rooms.create_room(conn, "next", "Next queued room", owner=OPERATOR,
+                          seats=[("beta", "beta"), ("alpha", "manual")])
+        rooms.post(conn, "next", "Process this after the closed room", author=OPERATOR)
+        conn.commit()
+        _wait_until(next_turn_recorded)
+        still_running = proc.poll() is None
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert still_running, out
+    assert proc.returncode == 0, out
+    assert "ERROR" not in out and "Traceback" not in out
+    assert "r: alpha timed out after its delivery was cancelled" in out
+    assert "next: turn 1 by beta" in out
+    assert rooms.alerts(conn) == []
+    stale = _stale_events(conn)
+    assert [e["detail"]["after"] for e in stale] == ["timeout"]
+    assert stale[0]["detail"]["room"] == "r"
+    assert stale[0]["detail"]["timeout_seconds"] == 3
     assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
 
 
