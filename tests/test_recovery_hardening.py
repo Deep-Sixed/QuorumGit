@@ -22,7 +22,7 @@ import time
 
 import pytest
 import test_dispatcher as td
-from test_process_cleanup import SignalLog, sleeper, stop
+from test_process_cleanup import SignalLog, exited_children_not_kept, sleeper, stop
 
 from quorumgit import adapters, audit, dispatcher, registry, rooms, store
 from quorumgit.config import Config
@@ -477,12 +477,9 @@ def test_recovery_settles_each_worker_in_one_transaction(env, monkeypatch):
     assert len(_events(conn, "room.worker_recovered")) == 1
 
 
-def test_recovery_skips_a_claim_settled_since_it_was_listed(env, monkeypatch):
-    """Another dispatcher's recovery settles the claim, worker record and
-    all, between this one listing it and reaching it."""
-    cfg, conn, prompts = env
-    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
-    _dead_dispatcher_claim(conn)
+def _settled_while_listed(cfg, monkeypatch, *, holder: str, take_over: bool) -> dict:
+    """A second connection settles the listed claim, worker record and all,
+    between the dispatcher under test listing it and reaching it."""
     real = rooms.claimed_deliveries
     settled = {"done": False}
 
@@ -490,7 +487,9 @@ def test_recovery_skips_a_claim_settled_since_it_was_listed(env, monkeypatch):
         found = real(c)
         if found and not settled["done"]:
             settled["done"] = True
-            other = dispatcher.Dispatcher(cfg, holder="other")
+            if take_over:
+                _take_over_lease(cfg)
+            other = dispatcher.Dispatcher(cfg, holder=holder)
             try:
                 assert [r.outcome for r in other.recover()] == ["uncertain"]
             finally:
@@ -498,7 +497,33 @@ def test_recovery_skips_a_claim_settled_since_it_was_listed(env, monkeypatch):
         return found
 
     monkeypatch.setattr(rooms, "claimed_deliveries", listing)
-    assert td._drain(cfg) == []  # nothing left for this one, and no error
+    return settled
+
+
+def test_recovery_skips_a_claim_settled_since_it_was_listed(env, monkeypatch):
+    """The claim is settled, under the same lease, between recovery listing
+    it and reaching it: there is nothing left to do, and no error."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    _dead_dispatcher_claim(conn)
+    settled = _settled_while_listed(cfg, monkeypatch, holder="main", take_over=False)
+    main = dispatcher.Dispatcher(cfg, holder="main", base_env=dict(os.environ))
+    assert main.run(once=True) == []
+    assert settled["done"]
+    assert len(rooms.alerts(conn)) == 1
+    assert len(_events(conn, "room.worker_recovered")) == 1
+    assert td._stale_events(conn) == []
+
+
+def test_recovery_stops_when_a_successor_has_settled_what_it_listed(env, monkeypatch):
+    """A successor takes the lease and settles the claim first. This
+    dispatcher stops; it does not go on to settle anything, twice or at all."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    _dead_dispatcher_claim(conn)
+    settled = _settled_while_listed(cfg, monkeypatch, holder="successor", take_over=True)
+    with pytest.raises(dispatcher.DispatcherError, match="taken over"):
+        td._drain(cfg)
     assert settled["done"]
     assert len(rooms.alerts(conn)) == 1
     assert len(_events(conn, "room.worker_recovered")) == 1
@@ -580,6 +605,8 @@ def test_an_uncontained_timeout_is_unverified_and_needs_acknowledgement(env, mon
     results = td._drain(cfg)
     assert [r.outcome for r in results] == ["uncertain"]
     assert "descendants" in results[0].detail
+    if POSIX:  # the agent itself was stopped, and the alert does not say less
+        assert "is no longer running" in results[0].detail
     worker = _workers(conn)[0]
     assert (worker["cleanup"], worker["end_reason"]) == ("unverified", "terminated")
     assert "descendants" in store.json_loads(worker["detail"], {})["limitation"]
@@ -611,7 +638,13 @@ def test_an_uncontained_timeout_in_a_closed_room_still_alerts(env, monkeypatch):
     ({"stage": "starting"}, ("unverified", "start_unknown")),
     ({"stage": "started"}, ("unverified", "start_unknown")),
     ({"stage": "started", "pid": 7}, ("unverified", "not_reaped")),
-    ({"stage": "started", "pid": 7, "reaped": True}, ("complete", "exited")),
+    ({"stage": "started", "pid": 7, "reaped": True}, ("unverified", "exited")),
+    ({"stage": "started", "pid": 7, "reaped": True, "contained": True},
+     ("complete", "exited")),
+    ({"stage": "started", "pid": 7, "reaped": True, "unchecked": True},
+     ("complete", "exited")),
+    ({"stage": "started", "pid": 7, "reaped": True, "terminated": True,
+      "unchecked": True}, ("unverified", "terminated")),
     ({"stage": "started", "pid": 7, "reaped": True, "terminated": True,
       "contained": True}, ("complete", "terminated")),
     ({"stage": "started", "pid": 7, "reaped": True, "terminated": True},
@@ -623,6 +656,256 @@ def test_cleanup_is_complete_only_when_the_dispatcher_established_it(seen, expec
     cleanup, reason, detail = dispatcher.cleanup_of(adapters.Invocation(**seen))
     assert (cleanup, reason) == expected
     assert bool(detail.get("limitation")) is (cleanup == "unverified")
+
+
+# ---------- F8: a retry never starts beside what the failed attempt left running
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX process groups")
+def test_a_retry_never_starts_beside_the_failed_attempts_descendant(env):
+    """The agent fails, leaving a child in its own process group that holds
+    none of its streams. The retry must not find that child still running."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "LINGER,CONSENSUS", "beta": "CONSENSUS"},
+             max_attempts=3)
+    lingering = None
+    try:
+        results = td._drain(cfg)
+        lingering = int((prompts / "linger.alpha.1.pid").read_text())
+        assert [(r.agent, r.outcome) for r in results][:2] == [
+            ("alpha", "retry"), ("alpha", "completed")]
+        assert list(prompts.glob("overlap.*")) == [], (
+            "the retry started while the first attempt's descendant was running")
+        assert not td._alive(lingering)
+        first = _workers(conn)[0]
+        assert (first["cleanup"], first["end_reason"]) == ("complete", "exited")
+        assert rooms.alerts(conn) == []
+    finally:
+        if lingering is None and (prompts / "linger.alpha.1.pid").exists():
+            lingering = int((prompts / "linger.alpha.1.pid").read_text())
+        if lingering and td._alive(lingering):
+            os.kill(lingering, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def _unchecked_group(monkeypatch) -> None:
+    """kill_group cannot establish that the agent's group is its own (as when
+    the child was collected behind its back): the process is collected and
+    the answer is 'not contained'."""
+    def kill_group(proc):
+        proc.wait()
+        return False
+
+    monkeypatch.setattr(adapters, "kill_group", kill_group)
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX process groups")
+def test_a_failed_turn_is_not_retried_when_its_process_group_could_not_be_checked(
+        env, monkeypatch):
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=3)
+    _unchecked_group(monkeypatch)
+    results = td._drain(cfg)
+    assert [(r.agent, r.outcome) for r in results] == [("alpha", "uncertain")]
+    assert not (prompts / "alpha-2.txt").exists()
+    worker = _workers(conn)[0]
+    assert (worker["cleanup"], worker["end_reason"]) == ("unverified", "exited")
+    alerts = rooms.alerts(conn)
+    assert [a["kind"] for a in alerts] == ["uncertain"]
+    assert alerts[0]["detail"]["cleanup"] == "unverified"
+    with pytest.raises(rooms.RoomError, match="acknowledge"):
+        rooms.requeue(conn, "r", actor=OPERATOR)
+    conn.rollback()
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX process groups")
+def test_a_reply_is_kept_but_alerted_when_its_process_group_could_not_be_checked(
+        env, monkeypatch):
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONSENSUS", "beta": "CONSENSUS"})
+    _unchecked_group(monkeypatch)
+    results = td._drain(cfg)
+    assert [r.outcome for r in results] == ["completed", "completed"]
+    assert [w["cleanup"] for w in _workers(conn)] == ["unverified", "unverified"]
+    alerts = rooms.alerts(conn)
+    assert [a["kind"] for a in alerts] == ["uncertain", "uncertain"]
+    assert all(a["detail"]["cleanup"] == "unverified" for a in alerts)
+
+
+# ------------------ F7: a dispatcher that cannot contain agents does not start any
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX child collection")
+def test_the_dispatcher_refuses_to_run_where_it_cannot_contain_agents(env):
+    """With SIGCHLD ignored no agent could be stopped safely on a timeout, so
+    none is started: the dispatcher says why and stops before claiming."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    with exited_children_not_kept(), pytest.raises(
+            dispatcher.DispatcherError, match="SIGCHLD"):
+        td._drain(cfg)
+    assert not (prompts / "alpha-1.txt").exists()
+    live = td._room_state(cfg)["live_delivery"]
+    assert (live["state"], live["fence"]) == ("pending", 0)
+    assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
+    assert _events(conn, "dispatcher.started") == []  # refused before the lease
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX child collection")
+def test_a_turn_is_not_started_once_containment_is_lost(env):
+    """The same check guards each turn, not only the start."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    running = dispatcher.Dispatcher(cfg, base_env=dict(os.environ))
+    try:
+        running.acquire()
+        with exited_children_not_kept(), pytest.raises(
+                dispatcher.DispatcherError, match="SIGCHLD"):
+            running.step()
+        assert not (prompts / "alpha-1.txt").exists()
+        assert td._room_state(cfg)["live_delivery"]["state"] == "pending"
+    finally:
+        running.release()
+        running.close()
+
+
+# -------------------- F9: recovery acts only under the lease, like everything else
+
+
+def _successors_running_turn(cfg, conn):
+    """A legitimate successor holds the lease and has an agent running."""
+    successor = dispatcher.Dispatcher(cfg, holder="successor")
+    successor.acquire()
+    successor.close()
+    claimed = rooms.claim(conn, "r", claimed_by="successor", lease_seconds=600)
+    assert claimed is not None
+    worker = rooms.open_worker(conn, claimed["id"], claimed["fence"],
+                               launched_by="successor",
+                               identity=dispatcher.host_identity())
+    agent = sleeper()
+    rooms.start_worker(conn, worker, pid=agent.pid,
+                       process_start=adapters.process_start_time(agent.pid))
+    conn.commit()
+    return agent
+
+
+def test_recovery_by_a_dispatcher_that_lost_its_lease_touches_nothing(env):
+    """A dispatcher's lease expired before it recovered; a successor took
+    over and is running a turn. The expired dispatcher's recovery must not
+    settle the successor's live worker."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    expired = dispatcher.Dispatcher(cfg, holder="expired")
+    agent = None
+    try:
+        expired.acquire()
+        _expire_lease(conn)
+        agent = _successors_running_turn(cfg, conn)
+        with pytest.raises(dispatcher.DispatcherError, match="taken over"):
+            expired.recover()
+        worker = _workers(conn)[0]
+        assert (worker["state"], worker["cleanup"]) == ("running", None)
+        assert td._room_state(cfg)["live_delivery"]["state"] == "claimed"
+        assert rooms.alerts(conn) == []
+        assert _events(conn, "room.worker_recovered") == []
+        assert agent.poll() is None
+    finally:
+        expired.close()
+        if agent is not None:
+            stop(agent)
+
+
+def test_the_lease_is_checked_inside_the_transaction_that_settles(env, monkeypatch):
+    """The successor takes the lease after recovery has listed its work and
+    just before it opens the transaction to settle it. A check made any
+    earlier than that transaction would pass."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    _dead_dispatcher_claim(conn)
+    recovering = dispatcher.Dispatcher(cfg, holder="recovering")
+    real_begin = dispatcher.begin_immediate
+    taken = {"done": False}
+
+    def begin(c):
+        if c is recovering.conn and not taken["done"]:
+            taken["done"] = True
+            _take_over_lease(cfg)
+        real_begin(c)
+
+    try:
+        recovering.acquire()
+        monkeypatch.setattr(dispatcher, "begin_immediate", begin)
+        with pytest.raises(dispatcher.DispatcherError, match="taken over"):
+            recovering.recover()
+        assert taken["done"]
+        assert td._room_state(cfg)["live_delivery"]["state"] == "claimed"
+        assert rooms.alerts(conn) == []
+        assert _events(conn, "room.worker_recovered") == []
+    finally:
+        recovering.close()
+
+
+def test_recovery_does_not_act_on_a_lease_that_has_expired(env):
+    """Expired and not yet taken: a successor may take it at any moment, so
+    the dispatcher has stopped being the one to settle anything."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    _dead_dispatcher_claim(conn)
+    recovering = dispatcher.Dispatcher(cfg, holder="recovering")
+    try:
+        recovering.acquire()
+        _expire_lease(conn)
+        with pytest.raises(dispatcher.DispatcherError, match="lease"):
+            recovering.recover()
+        assert td._room_state(cfg)["live_delivery"]["state"] == "claimed"
+        assert rooms.alerts(conn) == []
+    finally:
+        recovering.close()
+
+
+def test_recovery_stops_as_soon_as_the_lease_is_taken_over(env, monkeypatch):
+    """Two claims to settle; the lease goes after the first. The first
+    settlement stands (it was made under the lease); the second is left."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
+    rooms.create_room(conn, "second", "Another room", owner=OPERATOR,
+                      seats=[("beta", "beta"), ("alpha", "alpha")])
+    rooms.post(conn, "second", "A second turn in flight", author=OPERATOR)
+    for name in ("r", "second"):
+        claimed = rooms.claim(conn, name, claimed_by="dead-dispatcher", lease_seconds=600)
+        assert claimed is not None
+    conn.commit()
+    recovering = dispatcher.Dispatcher(cfg, holder="recovering")
+    real_fail = rooms.fail
+    settled = []
+
+    def fail(c, *args, **kwargs):
+        outcome = real_fail(c, *args, **kwargs)
+        settled.append(args[0])
+        return outcome
+
+    real_commit = recovering._settle
+    seen = {"n": 0}
+
+    def settle(step):
+        done = real_commit(step)
+        seen["n"] += 1
+        if seen["n"] == 1:
+            _take_over_lease(cfg)
+        return done
+
+    monkeypatch.setattr(rooms, "fail", fail)
+    monkeypatch.setattr(recovering, "_settle", settle)
+    try:
+        recovering.acquire()
+        with pytest.raises(dispatcher.DispatcherError, match="taken over"):
+            recovering.recover()
+        assert len(settled) == 1
+        states = [row[0] for row in conn.execute(
+            "SELECT state FROM room_deliveries ORDER BY id")]
+        assert states == ["uncertain", "claimed"]
+        assert len(rooms.alerts(conn)) == 1
+    finally:
+        recovering.close()
 
 
 # ------------------------------------------------- invocation-specific records
