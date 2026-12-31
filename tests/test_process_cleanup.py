@@ -326,9 +326,12 @@ def test_a_child_lost_as_the_final_signal_is_sent_is_not_reported_contained(monk
     assert real_killpg is not None
 
     def killpg(pgid, sig):
-        real_killpg(pgid, sig)
-        if sig == SIGKILL:
-            os.waitpid(pgid, 0)  # collected behind kill_group's back
+        try:
+            # macOS refuses (EPERM) a group whose only member has exited.
+            real_killpg(pgid, sig)
+        finally:
+            if sig == SIGKILL:
+                os.waitpid(pgid, 0)  # collected behind kill_group's back
 
     monkeypatch.setattr(os, "killpg", killpg)
     assert adapters.kill_group(proc) is False
