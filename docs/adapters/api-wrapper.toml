@@ -1,0 +1,89 @@
+# Example adapter profile: an API-based room participant through a wrapper
+# executable (design: docs/design/api-adapter.md).
+#
+# NOT QUALIFIED. Unlike the CLI examples in this directory, no real wrapper has
+# been run against this profile. Its format was checked on 2026-12-18 with
+# `quorumgit adapter check` and `quorumgit adapter capabilities` against a stub
+# wrapper (new session, resume, session lost, model, per-turn tokens, version).
+# Follow the qualification steps in docs/design/api-adapter.md §9 before
+# seating a wrapper in a room.
+#
+# Install as $QUORUMGIT_DATA_DIR/adapters/api-wrapper.toml (chmod 644, owned by
+# the user running quorumgit). Before use, edit:
+#   1. `executable` and `version_command` - the wrapper's absolute path.
+#   2. The `--config` paths - the wrapper's own config file, which names the
+#      model, the effort, the per-session token ceiling and, optionally, a key
+#      file (0600). Replace `/home/USER` with your absolute home path (`~` and
+#      `$HOME` are not expanded), here and in [env] and [isolation].
+#   3. Create the wrapper's home, where it keeps one history file per session:
+#
+#          mkdir -p ~/.quorumgit/profiles/api-wrapper/home/sessions
+#          chmod 700 ~/.quorumgit/profiles/api-wrapper/home
+#
+# Never put a credential in this file or in the wrapper config: the wrapper
+# reads its credential from a signed-in profile or a 0600 key file
+# (docs/design/api-adapter.md §5).
+#
+# The wrapper offers the model no tools: this is a talk seat only.
+
+executable = "/opt/room-wrapper/bin/room-wrapper"
+timeout_seconds = 600
+
+new_session_args = ["new", "--config", "/home/USER/.quorumgit/profiles/api-wrapper/wrapper.toml"]
+resume_args = ["resume", "{session}", "--config", "/home/USER/.quorumgit/profiles/api-wrapper/wrapper.toml"]
+
+[env]
+# Variables that would redirect requests or add headers are removed, so a
+# poisoned environment cannot send room transcripts elsewhere. Add the
+# equivalents for the provider your wrapper uses.
+unset = ["ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_BASE_URL"]
+# The wrapper keeps its session histories under this home (and nothing else).
+set = { ROOM_WRAPPER_HOME = "/home/USER/.quorumgit/profiles/api-wrapper/home" }
+
+[result]
+source = "stdout_json"
+path = "$.result"
+error_path = "$.is_error"
+
+[session]
+source = "stdout_json"
+path = "$.session_id"
+
+[session_lost]
+stderr_contains = ["no session found"]
+
+[isolation]
+# QuorumGit checks this home before every turn (no instruction files, no
+# directory symlinks) and, after it, that exactly one fresh session record was
+# written and that it contains no system prompt: the wrapper must add no
+# instructions of its own (docs/design/api-adapter.md §3).
+home = "/home/USER/.quorumgit/profiles/api-wrapper/home"
+forbid = ["AGENTS.md", "CLAUDE.md", "GEMINI.md", "SYSTEM_PROMPT.md", "instructions.md"]
+records = ["sessions/{session}.json"]
+# History is written with json.dump defaults (", " and ": " separators); the
+# compact spellings are listed too in case a wrapper writes compact JSON.
+record_forbid = ['"role": "system"', '"role":"system"', '"system": ', '"system":"']
+
+# What the wrapper reports about each turn, for `quorumgit adapter capabilities`.
+[observe]
+version_command = ["/opt/room-wrapper/bin/room-wrapper", "--version"]
+
+[observe.model]
+source = "stdout_json"
+path = "$.model"
+
+[observe.tokens.turn]
+source = "stdout_json"
+input_includes_cache_read = false
+input = "$.usage.input_tokens"
+output = "$.usage.output_tokens"
+cache_read = "$.usage.cache_read_input_tokens"
+cache_write = "$.usage.cache_creation_input_tokens"
+
+[observe.tokens.session]
+source = "stdout_json"
+input_includes_cache_read = false
+input = "$.session_usage.input_tokens"
+output = "$.session_usage.output_tokens"
+cache_read = "$.session_usage.cache_read_input_tokens"
+cache_write = "$.session_usage.cache_creation_input_tokens"
