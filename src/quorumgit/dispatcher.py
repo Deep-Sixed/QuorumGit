@@ -187,8 +187,12 @@ def cleanup_of(track: adapters.Invocation) -> tuple[str, str, dict[str, Any]]:
                           "still be running"}
     if track.unchecked:
         # Windows: the agent exited by itself and nothing can be said about
-        # what it started. Recorded so the record does not claim a check.
-        return "complete", reason, {"descendants": "not_checked"}
+        # what it started. Not verified, so not retried automatically.
+        return "unverified", reason, {
+            "descendants": "not_checked",
+            "limitation": "this platform offers no way to check or stop what "
+                          "an agent started once the agent has exited; it may "
+                          "still be running"}
     return "unverified", reason, {
         "limitation": "the agent exited, but its process group could not be "
                       "checked or stopped while known to be the agent's; what "
@@ -495,13 +499,19 @@ class Dispatcher:
         def end() -> str | None:
             """Close the worker record; call inside the settling transaction.
 
-            Returns the cleanup recorded, or None if the record had already
-            been closed (by a successor's recovery, which has reported it).
+            Returns the cleanup recorded; or "unchecked" for one recorded as
+            unverified only because this platform can never check an exit
+            (a failed turn is still not retried, but there is nothing to
+            alert the owner to on every turn); or None if the record had
+            already been closed (by a successor's recovery, which has
+            reported it).
             """
             cleanup, reason, detail = cleanup_of(track)
             closed = rooms.end_worker(self.conn, worker, cleanup=cleanup,
                                       reason=reason, detail=detail)
-            return cleanup if closed else None
+            if not closed:
+                return None
+            return "unchecked" if track.unchecked else cleanup
 
         self.log(f"{name}: {seat['agent']} ({profile.name}) turn starting")
         try:
