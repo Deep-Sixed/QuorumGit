@@ -35,11 +35,9 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
-import os
 import platform
 import re
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -566,14 +564,10 @@ def cli_version(
                 + ("" if contained else "; the descendant was not stopped") + ")"
             )
             return _unavailable()
-        if sys.platform != "win32" and proc.returncode is None:
-            # Still uncollected, so the group number is still this process's.
-            try:
-                os.killpg(proc.pid, 0)
-            except (ProcessLookupError, PermissionError):
-                pass
-            else:
-                adapters.kill_group(proc)
+        if proc.returncode is None:
+            # Exited and not yet collected: kill_group stops whatever is left
+            # in its group if, and only if, the group is still this process's.
+            adapters.kill_group(proc)
         returncode = proc.wait()
     finally:
         if temp_cwd is not None:

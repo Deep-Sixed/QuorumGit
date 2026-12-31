@@ -403,6 +403,13 @@ class Dispatcher:
 
     # ------------------------------------------------------------- turns
 
+    @staticmethod
+    def _require_containment() -> None:
+        """Start no agent that could not be stopped safely afterwards."""
+        problem = adapters.containment_problem()
+        if problem is not None:
+            raise DispatcherError(f"Refusing to start agents: {problem}.")
+
     def step(self, room_name: str | None = None) -> TurnResult | None:
         """Run at most one turn. Returns None when no room is waiting."""
         candidates = [room_name] if room_name else rooms.rooms_with_pending_turns(self.conn)
@@ -414,6 +421,7 @@ class Dispatcher:
 
     def _turn(self, name: str) -> TurnResult | None:
         # 1. CLAIM
+        self._require_containment()
         room = rooms.get_room(self.conn, name)
         live = rooms.live_delivery(self.conn, room["id"])
         if live is None or live["state"] != "pending":
@@ -633,6 +641,7 @@ class Dispatcher:
         interrupted. The lease is released on the way out.
         """
         stop = should_stop or (lambda: False)
+        self._require_containment()
         self.acquire()
         results: list[TurnResult] = []
         try:
