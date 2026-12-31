@@ -1,0 +1,19 @@
+=== before the fix: e95ee307599b49eeaa490c4f4b867667724e3024
+Darwin 25.6.0 | Python 3.11.9 | uid 501
+source under test: ../before/src
+agent pid = process group: 1215
+helper before: 1218  1215 root S<   sleep 20
+kill_group returned True after 0.12s; agent returncode -15
+helper after:  1218  1215 root S<   sleep 20
+helper is: running, and not this user's to signal
+RESULT: DEFECT - containment reported while a group member is still running
+
+=== after the fix: d720fbcee9a8cf82fd1f88108a1a544cb3f8bc3c
+Darwin 25.6.0 | Python 3.11.9 | uid 501
+source under test: ../after/src
+agent pid = process group: 1337
+helper before: 1340  1337 root S<   sleep 20
+kill_group returned False after 2.11s; agent returncode -15
+helper after:  1340  1337 root S<   sleep 20
+helper is: running, and not this user's to signal
+RESULT: correct - not reported as contained; the survivor is left for the owner

@@ -171,16 +171,30 @@ dispatcher without it.
 
 **Programs an agent leaves running.** On Linux and macOS, when an agent
 exits, whatever it left running in its process group is stopped before the
-next turn or retry starts. If an agent CLI has a helper that must outlive a
-turn, it has to start its own session; QuorumGit then neither stops nor
-reports it.
+next turn or retry starts, and the group is then checked to be empty. If an
+agent CLI has a helper that must outlive a turn, it has to start its own
+session; QuorumGit then neither stops nor reports it.
+
+If something in the group is still running afterwards, the turn becomes
+`uncertain` with an alert saying its cleanup is `unverified`, and it is not
+retried. The usual cause is a helper the agent started as another user
+(through `sudo`), which the dispatcher is not allowed to signal. Find it
+with `ps -A -o pid,user,pgid,command` (the agent's process number in the
+alert is the process-group number to look for in the third column), stop it
+yourself, then re-queue with the acknowledgement. The same happens on every turn if `/proc` is mounted with
+`hidepid`, because the dispatcher then cannot see other users' processes to
+check; run the dispatcher where it can.
 
 **Windows.** A timed-out or interrupted agent is stopped, but not the
 programs it started: Windows can only find those by parent-process number,
 which is not tied to anything. The alert says so, the turn's cleanup is
 `unverified`, and re-queuing needs the same acknowledgement. When an agent
-exits by itself, nothing it started is checked or stopped, so a retry or the
-next turn can start beside it.
+exits by itself, nothing it started can be checked or stopped either. So on
+Windows **no failed turn is retried automatically**: a crash, an error or a
+lost session leaves the turn `uncertain` with an alert, and it waits for
+`room requeue --acknowledge-unverified-cleanup`. Turns that succeed carry on
+without an alert. Windows is not suitable for unattended operation until
+agents run inside a job object (a later ticket).
 
 **Upgrading QuorumGit.** Stop the service, upgrade, run `quorumgit init`
 (applies new migrations), start the service.

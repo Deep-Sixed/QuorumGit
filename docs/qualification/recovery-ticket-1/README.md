@@ -119,8 +119,9 @@ rather than `ps -E`.
 
 - Any mechanism that terminates a process the dispatcher did not start
   itself. Recovery signalling is off on Linux, macOS and Windows.
-- Windows descendant cleanup, in any path. This includes an agent that exits
-  by itself: on Windows a retry can start beside what it left running.
+- Windows descendant cleanup, in any path. Since round 3 (section 7) no
+  failed turn is retried automatically on Windows; the next turn after a
+  successful one can still start beside what the previous agent left running.
 - Detection or reporting of descendants that leave the agent's process group.
 - Behaviour under a real production workload: everything above used fake
   agents and disposable processes.
@@ -211,3 +212,104 @@ place, with a test that fails without it.
   which other code in the dispatcher's own process could collect the agent
   (limitation 6 in the design note). The tests show the check is made and
   acted on at each step; they cannot show that no window remains.
+
+## 7. Verification round 3: finding F10, and no automatic retry on Windows
+
+Review of candidate `e95ee307599b49eeaa490c4f4b867667724e3024` asked whether
+a group kill that does not fully succeed could still be reported as a
+completed cleanup. It could. Sections 1 to 6 describe earlier candidates and
+are kept as they were.
+
+### F10 reproduced before fixing
+
+An agent starts a helper as another user, through passwordless `sudo`, in its
+own process group. The group signal reaches the agent, reports no error, and
+does not reach the helper; `kill_group` reported the group as contained while
+the helper ran on. Run on GitHub-hosted runners from the scratch branch
+(`experiments/recovery/partial_group_kill.py`, commit `7b11d7e`,
+[run 53053486783](https://github.com/Deep-Sixed/QuorumGit/actions/runs/53053486783)),
+against the tree before the fix and the tree after it. Unedited outputs are
+in [platform/](platform/) as `f10-*.txt`.
+
+| Platform | Before (`e95ee30`) | After (`d720fbc`) |
+|---|---|---|
+| Linux 7.0 (Ubuntu), Python 3.11 and 3.14 | `kill_group returned True`; helper still running: **defect** | `returned False` after 2 s; helper left running and reported |
+| macOS (Darwin 25.6), Python 3.11 and 3.14 | `kill_group returned True`; helper still running: **defect** | `returned False` after 2 s; helper left running and reported |
+
+Only processes the probe starts are involved. The root-owned helper is a
+`sleep 20` that ends by itself; nothing is signalled by number.
+
+The regression tests were written and committed first (`44a5f9c`) and run
+against the unchanged candidate: **28 failed, 101 passed** in the two
+recovery test files ([round-3-candidate-failures.txt](round-3-candidate-failures.txt)).
+Nine of the 28 fail on behaviour; the other 19 are unit tests of the group
+listing, which did not exist on that candidate.
+
+| Subject | Test | How it fails on `e95ee30` |
+|---|---|---|
+| F10 | `test_kill_group_does_not_claim_a_group_with_a_member_it_may_not_signal` (the real case, through `sudo`) | `containment reported with another user's process still running in the group` |
+| F10 | `test_kill_group_does_not_claim_a_group_it_could_not_empty` (the same delivery, simulated, so it runs without `sudo`) | `containment reported with a group member still running` |
+| F10 | `test_a_retry_does_not_start_beside_a_member_the_group_kill_did_not_reach` (through a dispatcher) | the turn is retried and completes: `retry`, `completed` instead of `uncertain` |
+| F10 | `test_a_group_that_cannot_be_listed_is_not_reported_contained` | `True` |
+| F10 | `test_kill_group_reports_a_group_it_emptied` | containment is reported before the group is empty |
+| F10 | `test_kill_group_does_not_wait_for_a_leader_its_signals_did_not_stop` | waits for the process without a bound |
+| Windows | `test_a_failed_turn_is_not_retried_where_an_exit_cannot_be_verified` | `retry`, `completed` instead of `uncertain` |
+| Windows | `test_a_reply_is_kept_without_an_alert_where_no_exit_can_be_verified`, the `cleanup_of` table | recorded `complete` |
+
+The real-`sudo` test runs wherever `sudo` is passwordless and leaves its
+command in the caller's process group, and skips itself otherwise. It ran,
+and was not skipped, on the Linux and macOS CI jobs and locally; the skip
+counts in the pull request's checks account for it.
+
+The two Windows tests run for real on Windows. On Linux and macOS the same
+state (an exit about which nothing is known) is imposed on the invocation, so
+the rule is tested on every platform.
+
+### After the fixes
+
+| Check | Result |
+|---|---|
+| Full suite, Linux (local, Python 3.14.8) | **767 passed, 1 skipped** (previous candidate: 740 passed, 1 skipped) |
+| CI: Lint, and Ubuntu / macOS / Windows × Python 3.11 / 3.14 | see the pull request's checks |
+| Ruff; Pyright for Linux, macOS and Windows; `git diff --check` | clean |
+| Mutation testing | **99 mutants, 99 killed, 0 survived** ([mutation-results-round-3.txt](mutation-results-round-3.txt)) |
+
+The 99 mutants are round 2's 84, less one retired, plus 16 new: 13 for F10
+(containment reported without the listing; "cannot tell" counted as empty;
+no time given for the group to empty; the leader not required in the
+listing; running and exited members confused; the thread check; each reason
+for distrusting `/proc`; waiting without bound; `ps` not telling an exited
+member from a running one) and 3 for the Windows rule (recorded as complete;
+an alert on every successful turn; a POSIX exit passed off as "unchecked").
+The retired mutant weakened a guard that kept "not checked" from excusing a
+failed kill when "not checked" still meant `complete`; nothing unchecked is
+`complete` any more, so there is nothing left for it to break. Two round 2
+mutants were re-pointed at the code that replaced what they targeted. The
+script is `experiments/recovery/mutate_ticket1_round3.py` on the scratch
+branch.
+
+A first run of this set left three survivors, resolved before the run
+recorded above. The polling after the final signal had no deterministic test
+(added). The check that the agent is still held after the listing was masked
+by the rule that the agent must appear in the listing; a test now separates
+them (an empty listing does not stand in for holding the child). The third
+was the retired mutant.
+
+Existing tests changed for Windows only: three dispatcher tests and one
+recovery test that expect an automatic retry are skipped there, and three
+others expect `uncertain`, or `unverified`, there. On Linux and macOS their
+expectations are unchanged. To find them, the whole suite was run locally
+with every exit forced into the Windows state; with the tests' Windows
+expectations switched on the same way, only tests that are skipped on
+Windows failed.
+
+### What this round does not establish
+
+- The listing is a look, not a proof: see limitation 7 in the design note.
+- The `hidepid` handling is tested on the mount-table text and by making the
+  check answer "hidden". No test ran on a host whose `/proc` is actually
+  mounted that way.
+- The macOS listing (`/bin/ps`) is exercised by the macOS CI jobs and the
+  runs above, and its parsing by a test that runs wherever there is a `ps`.
+  It is not mutation-tested on macOS itself.
+- Windows behaviour is exercised by Windows CI only.
