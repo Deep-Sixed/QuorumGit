@@ -26,9 +26,37 @@ wherever that cannot be established QuorumGit does not signal: it reports.
 | A turn whose room was closed after its dispatcher died was never examined, so its agent ran on unreported. | Recovery walks worker records, not deliveries: a worker whose delivery was cancelled is still settled and alerted. |
 | A delivery that changed while recovery ran aborted the dispatcher's start. | Each worker is settled in one transaction that re-reads it; a change is recorded as `room.stale_result` and recovery continues. |
 | On a timeout, the agent's process group was sent SIGTERM, the agent was collected, and the group number was then sent SIGKILL. After the collection that number could belong to another process group. | Every signal is sent while the agent is still uncollected, and so still pins its number. A process already collected is never signalled. |
+| "Not collected by this code" was taken to mean "still uncollected". With SIGCHLD ignored the kernel collects a child by itself, and other code in the process can too; the number was then signalled anyway. | The kernel is asked, without collecting, immediately before each signal (see [When a number may be signalled](#when-a-number-may-be-signalled)). If the child is not this process's own, or would not stay uncollected, nothing is sent and nothing is waited for. |
+| An agent that exited was collected at once. What it had left running in its process group was not noticed, was recorded as `complete`, and a retry could start beside it. | On Linux and macOS an exited agent is held uncollected while what is left of its group is stopped; only then is it collected. Where that cannot be done under the rule, cleanup is `unverified`: an alert, and no automatic retry. |
+| Recovery settled whatever it found without checking the lease, so a dispatcher whose lease had been taken over could mark its successor's running agent as left behind. | Each settlement checks the lease inside its own transaction; without it the dispatcher stops and changes nothing. |
 | The version probe signalled a process group after collecting its leader. | The same rule applies there. |
 | A dispatcher that had lost its lease could still start an agent. | The lease is checked in the claim's transaction, again immediately before the process is created (and must outlast the agent's timeout), and again when the process is recorded; an agent started as the lease is lost is stopped at once by the dispatcher that started it. |
 | The timeout clock started after the dispatcher had recorded the process. | It starts when the process exists; nothing done in between extends it. |
+
+## When a number may be signalled
+
+`adapters.kill_group` is the only code that signals a process group, and it
+signals only a child it can show it still holds. All of these must be true
+immediately before each signal:
+
+1. The process has not been collected through its `Popen` object.
+2. SIGCHLD is at its default in the dispatcher. If it is ignored, the kernel
+   collects a child the moment it exits; if it is handled, the handler may.
+   In both cases the number could be released between the check and the
+   signal, so the answer is no even for a child that is still running.
+3. The kernel, asked with `waitid(..., WNOWAIT | WNOHANG)`, says the process
+   is this process's child, running or exited. This collects nothing. "No
+   such child" means the number is no longer the dispatcher's, whoever
+   collected it. macOS before Python 3.13 has no `os.waitid`; the same call
+   is made through the C library.
+
+After the last signal the same question is asked once more. `kill_group`
+reports the group as contained only if the answer is still yes, which shows
+it was yes for every signal. Otherwise it reports "not contained", sends
+nothing further, and does not wait for the process.
+
+A dispatcher that could not satisfy 2 or 3 does not start agents at all: it
+refuses to run, and refuses each turn, with the reason.
 
 ## Worker records
 
@@ -43,9 +71,11 @@ launching ──▶ running ──▶ ended (cleanup: complete | unverified)
 `cleanup` is what the dispatcher that started the process could itself
 establish:
 
-- `complete`: the process was never started; or it exited and was collected
-  by that dispatcher; or that dispatcher killed its whole process group while
-  still holding it uncollected.
+- `complete`: the process was never started; or that dispatcher stopped its
+  whole process group while still holding it uncollected, after it exited by
+  itself or on a timeout or interruption. On Windows, an agent that exited by
+  itself is also `complete`, with `descendants: not_checked` in the record's
+  detail: nothing was checked, and the record says so (limitation 4).
 - `unverified`: anything else. Every worker settled by recovery is
   `unverified`, whatever it finds: a legacy claim with no record, a record
   with no process, a record from another host, boot or process namespace, a
@@ -86,18 +116,35 @@ These are deliberate, and each is reported rather than papered over.
 3. **Descendants that leave the process group are not seen.** `complete`
    speaks for the agent's process group. A descendant that started its own
    session is outside it, and is neither stopped nor reported.
-4. **Windows: descendants are not stopped at all.** Windows finds a process's
-   descendants only by parent-process number, which is bound to nothing. On a
-   timeout or interruption only the agent process itself is terminated,
-   through the handle the dispatcher holds; the turn's cleanup is recorded as
-   `unverified` and the alert says its descendants may still be running. This
-   is a reduction in cleanup on Windows compared with the previous
-   `taskkill /T`, made because that tree walk ends in a kill by number.
-5. **macOS before Python 3.13 has no `os.waitid`.** The timeout path there
-   cannot observe the agent's exit without collecting it, so it waits the
-   full grace period (5 s) before the final SIGKILL when other group members
-   linger. It is slower, not less safe.
-6. **A dispatcher frozen for longer than its lease, between the last lease
+4. **Windows: descendants are not stopped, or checked, at all.** Windows
+   finds a process's descendants only by parent-process number, which is
+   bound to nothing. On a timeout or interruption only the agent process
+   itself is terminated, through the handle the dispatcher holds; the turn's
+   cleanup is recorded as `unverified` and the alert says its descendants may
+   still be running. This is a reduction in cleanup on Windows compared with
+   the previous `taskkill /T`, made because that tree walk ends in a kill by
+   number. When an agent exits by itself, nothing can be said about what it
+   started, so **on Windows a retry, or the next turn, can still start beside
+   a failed attempt's descendants.** The record carries
+   `descendants: not_checked` rather than claiming a check. Windows is not
+   qualified for this until agents run inside a job object.
+5. **On Linux and macOS, whatever an agent leaves in its process group is
+   stopped when the agent exits**, on success as well as failure. A helper
+   an agent CLI means to outlive it must leave the group (start its own
+   session); it is then outside what QuorumGit sees (limitation 3).
+6. **The check before a signal narrows a window; it cannot close it.** POSIX
+   has no way to signal a process group through a handle. If other code in
+   the dispatcher's own process collected the agent in the instant between
+   the kernel's answer and the signal, the signal would go to a released
+   number. The dispatcher contains no such code and refuses to run with a
+   SIGCHLD handler or with SIGCHLD ignored; the check after the last signal
+   detects the case and the cleanup is then `unverified`, but it cannot undo
+   the signal. Closing the window needs the one-supervisor-per-invocation
+   design below, where nothing else shares the agent's parent process.
+7. **Where the dispatcher cannot hold an exited agent, it does not run.** A
+   dispatcher started with SIGCHLD ignored (inherited from whatever launched
+   it) or handled refuses to start agents and says why.
+8. **A dispatcher frozen for longer than its lease, between the last lease
    check and creating the process, can still start an agent after a
    successor has taken over.** The window is two adjacent statements; the
    agent is then stopped when the dispatcher tries to record it. Closing the

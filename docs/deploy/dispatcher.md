@@ -161,10 +161,26 @@ QuorumGit does not conclude that for you; the acknowledgement is the same.
 dispatcher finishes or stops its own agent before it exits. It arises when
 the dispatcher is killed outright (`kill -9`, the OOM killer, power loss).
 
+**"Refusing to start agents: SIGCHLD is not at its default".** The
+dispatcher can only stop an agent safely while the operating system keeps the
+exited agent for it, and that needs SIGCHLD at its default. A dispatcher
+launched by something that ignores SIGCHLD inherits that and refuses to run.
+The shipped systemd unit does not have this problem; a wrapper script or
+supervisor that sets `trap '' CHLD` (or the equivalent) does. Start the
+dispatcher without it.
+
+**Programs an agent leaves running.** On Linux and macOS, when an agent
+exits, whatever it left running in its process group is stopped before the
+next turn or retry starts. If an agent CLI has a helper that must outlive a
+turn, it has to start its own session; QuorumGit then neither stops nor
+reports it.
+
 **Windows.** A timed-out or interrupted agent is stopped, but not the
 programs it started: Windows can only find those by parent-process number,
 which is not tied to anything. The alert says so, the turn's cleanup is
-`unverified`, and re-queuing needs the same acknowledgement.
+`unverified`, and re-queuing needs the same acknowledgement. When an agent
+exits by itself, nothing it started is checked or stopped, so a retry or the
+next turn can start beside it.
 
 **Upgrading QuorumGit.** Stop the service, upgrade, run `quorumgit init`
 (applies new migrations), start the service.

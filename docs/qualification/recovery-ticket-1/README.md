@@ -119,7 +119,88 @@ rather than `ps -E`.
 
 - Any mechanism that terminates a process the dispatcher did not start
   itself. Recovery signalling is off on Linux, macOS and Windows.
-- Windows descendant cleanup, in any path.
+- Windows descendant cleanup, in any path. This includes an agent that exits
+  by itself: on Windows a retry can start beside what it left running.
 - Detection or reporting of descendants that leave the agent's process group.
 - Behaviour under a real production workload: everything above used fake
   agents and disposable processes.
+
+## 6. Verification round 2: findings F7, F8 and F9
+
+Independent verification of candidate
+`cdfd600d133620a02ef5082d4ace2b33c89523a8` reproduced three defects that
+sections 1 to 3 had missed. Sections 1 to 4 describe that candidate and are
+kept as they were; this section describes what changed after it.
+
+### Reproduced before fixing
+
+The regression tests were written and committed first (`fab5379`) and run
+against the unchanged candidate: **27 failed, 75 passed** in the two files
+they live in ([round-2-candidate-failures.txt](round-2-candidate-failures.txt)).
+
+| Finding | Test | How it fails on `cdfd600` |
+|---|---|---|
+| F7 signalling after the kernel has collected the child | `test_kill_group_sends_nothing_once_the_kernel_has_collected_the_child` (SIGCHLD ignored, the child gone, `Popen.returncode` still `None`) | `a number the kernel had released was signalled`, and the cleanup is reported complete |
+| F7 | `test_kill_group_sends_nothing_once_something_else_has_collected_the_child` | `a collected child's number was signalled` |
+| F7 | `test_kill_group_does_not_signal_a_running_child_it_cannot_pin` | SIGTERM and SIGKILL sent to a child that would not stay uncollected once it exited |
+| F7 | `test_a_child_lost_during_the_grace_period_is_not_sent_the_final_signal`, `test_a_child_lost_as_the_final_signal_is_sent_is_not_reported_contained` | containment reported (`True`) for a child that was collected mid-way |
+| F7 | `test_a_timeout_that_cannot_be_enforced_safely_is_reported_not_claimed` | the timeout says the process was stopped |
+| F7 (fail closed) | `test_the_dispatcher_refuses_to_run_where_it_cannot_contain_agents`, `test_a_turn_is_not_started_once_containment_is_lost` | `DID NOT RAISE`: agents are started |
+| F8 retry beside a descendant | `test_a_retry_never_starts_beside_the_failed_attempts_descendant` (a real dispatcher; the agent fails leaving a child in its own process group with its streams redirected) | `the retry started while the first attempt's descendant was running` |
+| F8 | `test_a_normal_exit_stops_what_is_left_of_the_agents_process_group` (failure and success) | the child is still running after the turn |
+| F8 | `test_a_failed_turn_is_not_retried_when_its_process_group_could_not_be_checked`, `test_a_reply_is_kept_but_alerted_…` | retried; recorded `complete`; no alert |
+| F9 recovery after losing the lease | `test_recovery_by_a_dispatcher_that_lost_its_lease_touches_nothing` (the lease expires, a successor acquires it, claims a turn and starts a worker; the expired dispatcher then recovers) | `DID NOT RAISE`: the successor's running worker is settled as `unverified` and its delivery as `uncertain` |
+| F9 | `test_the_lease_is_checked_inside_the_transaction_that_settles`, `test_recovery_stops_as_soon_as_the_lease_is_taken_over`, `test_recovery_does_not_act_on_a_lease_that_has_expired` | `DID NOT RAISE` |
+
+Three further tests added in this round pass on `cdfd600` too. They hold
+properties the candidate already had and exist so that the mutation run can
+tell if a fix loses them (a reaped process whose number is a child again;
+the version probe stopping what its command leaves behind; an agent that
+closes its streams and keeps running still times out).
+
+One existing test changed meaning.
+`test_recovery_skips_a_claim_settled_since_it_was_listed` had a second
+dispatcher recover without holding the lease, which is exactly what F9
+forbids. The settlement it races against is now made under the same lease,
+and `test_recovery_stops_when_a_successor_has_settled_what_it_listed` covers
+the takeover.
+
+### After the fixes
+
+| Check | Result |
+|---|---|
+| Full suite, Linux (local, Python 3.14.8) | **740 passed, 1 skipped** (candidate `cdfd600`: 711 passed, 1 skipped) |
+| CI: Lint, and Ubuntu / macOS / Windows × Python 3.11 / 3.14 | see the pull request's checks |
+| Ruff; Pyright for Linux, macOS and Windows; `git diff --check` | clean |
+| Mutation testing | **84 mutants, 84 killed, 0 survived** ([mutation-results-round-2.txt](mutation-results-round-2.txt)) |
+
+The 84 mutants are the 63 from section 3, eight of them re-pointed at the code
+that replaced what they targeted, and 21 new ones: 13 for F7 (each check
+before and after a signal, the SIGCHLD disposition, "lost" counted as
+"exited", waiting on a refused process, the two containment refusals, a lost
+exit status, the timeout's wording), 6 for F8 (collecting before the group is
+dealt with, claiming containment without stopping the group, classifying an
+unchecked exit as complete, the alert when a reply is kept, waiting for the
+process after its streams close, letting "not checked" excuse a failed kill)
+and 2 for F9 (no lease check; a check made
+outside the settling transaction). The script is
+`experiments/recovery/mutate_ticket1_round2.py` on the scratch branch.
+
+A first run of the new set left four survivors, all resolved before the run
+recorded above: two assertions were too loose to tell the mutant apart (the
+refusal to start now also asserts that no lease was taken; the timeout's
+wording is matched exactly), one test was missing (the version probe
+stopping what its command leaves in its group), and one guard was duplicated
+in three places so that removing any one changed nothing. It is now in one
+place, with a test that fails without it.
+
+### What this round does not establish
+
+- The Windows branches (`kill_group`, and the unchanged
+  `Popen.communicate` path in `run`) are exercised by Windows CI only.
+- The C-library `waitid` path used on macOS before Python 3.13 is exercised
+  by the macOS Python 3.11 CI job only.
+- The check before each signal narrows, and does not close, the window in
+  which other code in the dispatcher's own process could collect the agent
+  (limitation 6 in the design note). The tests show the check is made and
+  acted on at each step; they cannot show that no window remains.
