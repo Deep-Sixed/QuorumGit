@@ -924,9 +924,13 @@ def cmd_room_list(args, cfg) -> int:
 
 def cmd_room_requeue(args, cfg) -> int:
     with store.session(cfg) as conn:
-        result = rooms.requeue(conn, args.name, actor=_agent(args, cfg))
+        result = rooms.requeue(
+            conn, args.name, actor=_agent(args, cfg),
+            acknowledge_unverified_cleanup=args.acknowledge_unverified_cleanup)
         conn.commit()
-    print(f"delivery {result['delivery']} re-queued")
+    print(f"delivery {result['delivery']} re-queued"
+          + (" (unverified cleanup acknowledged)" if result["acknowledged_workers"]
+             else ""))
     return 0
 
 
@@ -949,7 +953,10 @@ def cmd_room_alerts(args, cfg) -> int:
         detail = alert["detail"]
         why = detail.get("error") or detail.get("reason") or ""
         print(f"{alert['id']}\t{alert['room']}\t{alert['kind']}\t{state}"
-              + (f"\t{why[:120]}" if why else ""))
+              + (f"\t{why[:120]}" if why else "")
+              + ("\tcleanup unverified: stop the agent yourself, then requeue "
+                 "with --acknowledge-unverified-cleanup"
+                 if detail.get("cleanup") == "unverified" else ""))
     if not found:
         print("no open alerts" if not args.all else "no alerts")
     return 0
@@ -1378,6 +1385,10 @@ def build_parser() -> argparse.ArgumentParser:
     add("requeue", cmd_room_requeue, lambda sp: (
         sp.add_argument("name"),
         sp.add_argument("--agent", help="room owner or an operator"),
+        sp.add_argument(
+            "--acknowledge-unverified-cleanup", action="store_true",
+            help="confirm you have checked for, and stopped, an agent process "
+                 "that QuorumGit could not show to be stopped"),
     ), parent=room)
     add("alerts", cmd_room_alerts, lambda sp: (
         sp.add_argument("--all", action="store_true",

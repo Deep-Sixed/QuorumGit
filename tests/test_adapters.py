@@ -1924,28 +1924,3 @@ def test_pr51_claude_example_profile_unsets_conflicting_env_vars_and_keeps_oauth
     assert built["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth-keep-me"
     assert profile.isolation is not None
     assert Path(built["CLAUDE_CONFIG_DIR"]) == profile.isolation.home
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_kill_process_group_tolerates_eperm_for_a_zombie_group(monkeypatch):
-    """macOS answers EPERM for a group of unreaped zombies; that means gone."""
-    import signal
-    calls = []
-
-    def fake_killpg(pgid, sig):
-        calls.append(sig)
-        if sig == 0:
-            raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(os, "killpg", fake_killpg)
-    assert adapters.kill_process_group(12345) is True
-    assert calls == [signal.SIGTERM, 0]
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_kill_process_group_reports_a_group_it_may_not_signal(monkeypatch):
-    def fake_killpg(pgid, sig):
-        raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(os, "killpg", fake_killpg)
-    assert adapters.kill_process_group(12345) is False

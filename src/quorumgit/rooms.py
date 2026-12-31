@@ -15,6 +15,14 @@ autonomous dispatcher later):
 complete() and fail() require the fence returned by claim(), so a result from
 an invocation that has since been abandoned can never be accepted.
 
+Each agent process the dispatcher starts for a claim has its own record
+(open_worker / start_worker / end_worker), named by a marker that is never
+reused. The record says what the dispatcher could establish about stopping
+that process. Nothing here, or anywhere else, signals a process because of
+what a record says: a stored process number is evidence for a person, not a
+handle. A claim whose process could not be shown to be stopped is never
+retried automatically, and re-queuing it needs an explicit acknowledgement.
+
 Rooms record conversation only. Nothing in this module reads or writes
 approvals: a room's outcome authorizes nothing.
 """
@@ -23,6 +31,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+import secrets
+from collections.abc import Mapping
 from typing import Any
 
 from . import audit, registry
@@ -574,7 +584,10 @@ def claim(
         UPDATE room_deliveries
         SET state = 'claimed', fence = fence + 1, attempts = attempts + 1,
             delivered_through_message_id = ?, claimed_by = ?,
-            lease_expires_at = unixepoch() + ?, updated_at = unixepoch()
+            lease_expires_at = unixepoch() + ?, updated_at = unixepoch(),
+            -- Retired (migration 015): whatever an earlier claim left here
+            -- must not follow the delivery into this one.
+            worker_pgid = NULL
         WHERE id = ?
         """,
         (top[0], claimed_by, lease_seconds, delivery["id"]),
@@ -734,6 +747,8 @@ def fail(
 
     ``uncertain`` is for an invocation that timed out or was orphaned and may
     have had effects; it is never retried automatically (see ``requeue``).
+    The same holds, whatever the caller asks, when this claim's worker record
+    does not say its cleanup is complete.
     """
     begin_immediate(conn)
     delivery = _require_current_claim(conn, delivery_id, fence)
@@ -742,7 +757,11 @@ def fail(
     ).fetchone()
     assert room_row is not None
     room = get_room(conn, room_row[0])
-    if uncertain:
+    worker = get_worker_for_claim(conn, delivery_id, fence)
+    # An invocation whose process was not shown to be stopped may still be
+    # running: starting another beside it is never automatic.
+    unverified = worker is not None and worker["cleanup"] != "complete"
+    if uncertain or unverified:
         state = "uncertain"
     elif delivery["attempts"] < room["max_attempts"]:
         state = "pending"
@@ -768,9 +787,14 @@ def fail(
         _close(conn, room, "failed", actor=None,
                detail={"delivery": delivery_id, "error": error[:500]})
     elif state == "uncertain":
-        _alert(conn, room, "uncertain",
-               {"delivery": delivery_id, "agent": delivery["agent"],
-                "error": error[:500]})
+        detail: dict[str, Any] = {"delivery": delivery_id, "agent": delivery["agent"],
+                                  "error": error[:500]}
+        if worker is not None:
+            detail["worker"] = worker["id"]
+            detail["cleanup"] = worker["cleanup"] or "unverified"
+        if unverified:
+            detail["requeue_requires_acknowledgement"] = True
+        _alert(conn, room, "uncertain", detail)
     return {"state": state}
 
 
@@ -821,8 +845,21 @@ def reply(
     return complete(conn, claimed["id"], claimed["fence"], body)
 
 
-def requeue(conn: Connection, name: str, *, actor: str | None) -> dict:
-    """Return an 'uncertain' delivery to 'pending' after the owner has checked it."""
+def requeue(
+    conn: Connection,
+    name: str,
+    *,
+    actor: str | None,
+    acknowledge_unverified_cleanup: bool = False,
+) -> dict:
+    """Return an 'uncertain' delivery to 'pending' after the owner has checked it.
+
+    If an agent process started for this delivery was not shown to be stopped
+    (its worker record ended ``unverified``), re-queuing would start a second
+    agent while the first may still be running. That needs the room owner or
+    an operator to say so explicitly; the acknowledgement is recorded on the
+    worker record, once, with who gave it.
+    """
     begin_immediate(conn)
     room = get_room(conn, name)
     _require_not_closed(room)
@@ -830,16 +867,43 @@ def requeue(conn: Connection, name: str, *, actor: str | None) -> dict:
     delivery = live_delivery(conn, room["id"])
     if delivery is None or delivery["state"] != "uncertain":
         raise RoomError(f"Room {name} has no uncertain delivery to re-queue.")
+    workers = _delivery_workers(conn, delivery["id"])
+    unsettled = [w["id"] for w in workers if w["state"] != "ended"]
+    if unsettled:
+        raise RoomError(
+            f"Room {name}: worker record {unsettled[0]} for this delivery is not "
+            "settled yet. Start the dispatcher (`quorumgit dispatch --once`) so "
+            "that recovery settles it, then re-queue."
+        )
+    pending = [w["id"] for w in workers
+               if w["cleanup"] == "unverified" and w["acknowledged_at"] is None]
+    if pending:
+        if not acknowledge_unverified_cleanup:
+            raise RoomError(
+                f"Room {name}: the agent process started for this delivery was not "
+                "shown to be stopped and may still be running. Check for it and "
+                "stop it yourself, then acknowledge that to re-queue: "
+                "`quorumgit room requeue --acknowledge-unverified-cleanup`."
+            )
+        assert actor is not None  # _require_owner_or_operator
+        actor_id = registry.get_agent(conn, actor)["id"]
+        for worker_id in pending:
+            conn.execute(
+                "UPDATE room_workers SET acknowledged_at = unixepoch(), "
+                "acknowledged_by_agent_id = ? WHERE id = ? AND acknowledged_at IS NULL",
+                (actor_id, worker_id),
+            )
     conn.execute(
         "UPDATE room_deliveries SET state = 'pending', updated_at = unixepoch() "
         "WHERE id = ?",
         (delivery["id"],),
     )
-    audit.record(
-        conn, "room.requeued", "room", room["id"], agent=actor,
-        detail={"room": name, "delivery": delivery["id"]},
-    )
-    return {"delivery": delivery["id"], "state": "pending"}
+    detail: dict[str, Any] = {"room": name, "delivery": delivery["id"]}
+    if pending:
+        detail["acknowledged_unverified_cleanup"] = pending
+    audit.record(conn, "room.requeued", "room", room["id"], agent=actor, detail=detail)
+    return {"delivery": delivery["id"], "state": "pending",
+            "acknowledged_workers": pending}
 
 
 def close_room(conn: Connection, name: str, *, actor: str | None) -> dict:
@@ -996,14 +1060,177 @@ def render_prompt(conn: Connection, delivery_id: int) -> str:
     return "\n".join(parts) + "\n"
 
 
-def record_worker(conn: Connection, delivery_id: int, fence: int, pgid: int) -> None:
-    """Remember the running invocation's process group, for recovery after a crash."""
+# ------------------------------------------------------- worker records
+
+_WORKER_COLUMNS = (
+    "w.id, w.delivery_id, w.fence, w.invocation, w.launched_by, w.origin, "
+    "w.host_id, w.boot_id, w.pid_namespace, w.pid, w.process_start, w.state, "
+    "w.cleanup, w.end_reason, w.detail, w.created_at, w.started_at, w.ended_at, "
+    "w.acknowledged_at"
+)
+_WORKER_KEYS = (
+    "id", "delivery_id", "fence", "invocation", "launched_by", "origin",
+    "host_id", "boot_id", "pid_namespace", "pid", "process_start", "state",
+    "cleanup", "end_reason", "detail", "created_at", "started_at", "ended_at",
+    "acknowledged_at",
+)
+IDENTITY_KEYS = ("host_id", "boot_id", "pid_namespace")
+
+
+def _worker_dict(row) -> dict:
+    worker = dict(zip(_WORKER_KEYS, row, strict=True))
+    worker["detail"] = json_loads(worker["detail"], {})
+    return worker
+
+
+def get_worker_for_claim(conn: Connection, delivery_id: int, fence: int) -> dict | None:
+    """The worker record of one claim, if it has one."""
+    row = conn.execute(
+        f"SELECT {_WORKER_COLUMNS} FROM room_workers w "
+        "WHERE w.delivery_id = ? AND w.fence = ?",
+        (delivery_id, fence),
+    ).fetchone()
+    return _worker_dict(row) if row else None
+
+
+def _delivery_workers(conn: Connection, delivery_id: int) -> list[dict]:
+    rows = conn.execute(
+        f"SELECT {_WORKER_COLUMNS} FROM room_workers w WHERE w.delivery_id = ? "
+        "ORDER BY w.id",
+        (delivery_id,),
+    ).fetchall()
+    return [_worker_dict(r) for r in rows]
+
+
+def _current_worker(conn: Connection, worker: Mapping[str, Any]) -> dict:
+    """Re-read a worker record, refusing anything but the exact invocation."""
+    row = conn.execute(
+        f"SELECT {_WORKER_COLUMNS} FROM room_workers w WHERE w.id = ?",
+        (worker.get("id"),),
+    ).fetchone()
+    if row is None or row[3] != worker.get("invocation"):
+        raise RoomError(
+            f"Worker record {worker.get('id')} does not belong to invocation "
+            f"{worker.get('invocation')!r}."
+        )
+    return _worker_dict(row)
+
+
+def open_worker(
+    conn: Connection,
+    delivery_id: int,
+    fence: int,
+    *,
+    launched_by: str,
+    identity: Mapping[str, str | None] | None = None,
+    origin: str = "dispatcher",
+) -> dict:
+    """Record, before it exists, the one process about to be started for a claim.
+
+    Call it in the transaction that made the claim. ``identity`` is where the
+    dispatcher runs (host, boot, process namespace) as far as it can tell;
+    like the process number recorded later it is evidence, never a handle.
+    """
     begin_immediate(conn)
+    _require_current_claim(conn, delivery_id, fence)
+    identity = identity or {}
+    row = conn.execute(
+        "INSERT INTO room_workers (delivery_id, fence, invocation, launched_by, "
+        "origin, host_id, boot_id, pid_namespace) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+        "RETURNING id",
+        (delivery_id, fence, secrets.token_hex(16), launched_by, origin,
+         *(identity.get(key) for key in IDENTITY_KEYS)),
+    ).fetchone()
+    assert row is not None
+    opened = get_worker(conn, row[0])
+    assert opened is not None
+    return opened
+
+
+def start_worker(
+    conn: Connection,
+    worker: Mapping[str, Any],
+    *,
+    pid: int,
+    process_start: str | None,
+) -> None:
+    """Attach the process that now exists to its record (launching -> running)."""
+    begin_immediate(conn)
+    current = _current_worker(conn, worker)
+    if current["state"] != "launching":
+        raise RoomError(
+            f"Worker record {current['id']} is {current['state']}; "
+            "a process can only be recorded once, while it is launching."
+        )
     conn.execute(
-        "UPDATE room_deliveries SET worker_pgid = ?, updated_at = unixepoch() "
-        "WHERE id = ? AND state = 'claimed' AND fence = ?",
-        (pgid, delivery_id, fence),
+        "UPDATE room_workers SET state = 'running', pid = ?, process_start = ?, "
+        "started_at = unixepoch() WHERE id = ?",
+        (pid, process_start, current["id"]),
     )
+
+
+def end_worker(
+    conn: Connection,
+    worker: Mapping[str, Any],
+    *,
+    cleanup: str,
+    reason: str,
+    detail: Mapping[str, Any] | None = None,
+) -> bool:
+    """Close a worker record with what was established about its process.
+
+    Returns False, changing nothing, if the record was already ended: the
+    first settlement stands, so settling twice is harmless.
+    """
+    begin_immediate(conn)
+    current = _current_worker(conn, worker)
+    if current["state"] == "ended":
+        return False
+    conn.execute(
+        "UPDATE room_workers SET state = 'ended', cleanup = ?, end_reason = ?, "
+        "detail = ?, ended_at = unixepoch() WHERE id = ?",
+        (cleanup, reason, json_dumps(dict(detail or {})), current["id"]),
+    )
+    return True
+
+
+def get_worker(conn: Connection, worker_id: int) -> dict | None:
+    row = conn.execute(
+        f"SELECT {_WORKER_COLUMNS} FROM room_workers w WHERE w.id = ?", (worker_id,)
+    ).fetchone()
+    return _worker_dict(row) if row else None
+
+
+def unresolved_workers(conn: Connection) -> list[dict]:
+    """Every worker record not yet ended, whatever became of its delivery.
+
+    For dispatcher recovery. A record outlives its claim on purpose: closing
+    a room cancels the delivery but does not stop the process.
+    """
+    rows = conn.execute(
+        f"SELECT {_WORKER_COLUMNS} FROM room_workers w WHERE w.state <> 'ended' "
+        "ORDER BY w.id"
+    ).fetchall()
+    return [_worker_dict(r) for r in rows]
+
+
+def delivery_context(conn: Connection, delivery_id: int) -> dict:
+    """A delivery with its room's name, for recovery's reports."""
+    delivery = _get_delivery(conn, delivery_id)
+    row = conn.execute(
+        "SELECT r.name, d.worker_pgid FROM room_deliveries d "
+        "JOIN rooms r ON r.id = d.room_id WHERE d.id = ?",
+        (delivery_id,),
+    ).fetchone()
+    assert row is not None
+    return {**delivery, "room": row[0], "legacy_worker_pgid": row[1]}
+
+
+def recovery_alert(conn: Connection, room_name: str, detail: dict[str, Any]) -> int:
+    """Tell the owner about a process recovery could not account for, when the
+    delivery it ran for is no longer claimed (so ``fail`` has nothing to mark)."""
+    begin_immediate(conn)
+    return _alert(conn, get_room(conn, room_name), "uncertain", detail)
 
 
 def reset_session(conn: Connection, participant_id: int) -> None:
@@ -1028,7 +1255,7 @@ def claimed_deliveries(conn: Connection) -> list[dict]:
     """Every delivery currently claimed, in any room (for dispatcher recovery)."""
     rows = conn.execute(
         f"""
-        SELECT {_DELIVERY_COLUMNS}, d.worker_pgid, r.name
+        SELECT {_DELIVERY_COLUMNS}, r.name
         FROM room_deliveries d
         JOIN room_participants p ON p.id = d.participant_id
         JOIN agents a ON a.id = p.agent_id
@@ -1036,7 +1263,7 @@ def claimed_deliveries(conn: Connection) -> list[dict]:
         WHERE d.state = 'claimed' ORDER BY d.id
         """
     ).fetchall()
-    return [{**_delivery_dict(r), "worker_pgid": r[13], "room": r[14]} for r in rows]
+    return [{**_delivery_dict(r), "room": r[13]} for r in rows]
 
 
 def rooms_with_pending_turns(conn: Connection) -> list[str]:
