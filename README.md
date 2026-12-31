@@ -234,7 +234,7 @@ re-run with --request to open these approvals.
 
 Updates to protected refs, force pushes, ref deletions, out-of-scope pushes, protected-path changes, and lease takeovers all require an approval. An approval is bound by SHA-256 hash to the **exact operation payload** (canonical JSON) — approving one push authorizes that push at those exact revisions, and nothing else.
 
-Canonical JSON follows RFC 8785 (JCS) under a restricted profile: an operation may contain only strings, booleans, `null`, integers within ±(2⁵³−1), arrays, and objects. Floats (including `NaN` and `Infinity`) and larger integers are refused with an error rather than hashed, because their serialized form is not reproducible across implementations; express a ratio as two integers.
+Canonical JSON follows RFC 8785 (JCS) under a restricted profile: an operation may contain only strings (valid Unicode text; lone surrogates such as a `\ud800` escape are refused), booleans, `null`, integers within ±(2⁵³−1), arrays, and objects. Floats (including `NaN` and `Infinity`) and larger integers are refused with an error rather than hashed, because their serialized form is not reproducible across implementations; express a ratio as two integers.
 
 The flow, driven by the rejection messages themselves:
 

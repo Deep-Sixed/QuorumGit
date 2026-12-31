@@ -1,12 +1,12 @@
 """Canonical JSON serialization and stable hashing.
 
-Every hashed artifact in QuorumGit (approval operations, handoff records)
-goes through this single implementation so hashes are reproducible across
-processes and time.
+Approval operations are hashed through this single implementation (via
+``gate.operation_hash``) so their hashes are reproducible across processes
+and time.
 
 Conforms to RFC 8785 (JSON Canonicalization Scheme) under a restricted
-profile: strings, booleans, null, integers within +/-(2**53-1), arrays, and
-objects with string keys. The implementation is self-contained rather than
+profile: strings (without lone surrogates), booleans, null, integers within
++/-(2**53-1), arrays, and objects with string keys. The implementation is self-contained rather than
 imported from a shared package: QuorumGit is independently distributable, and
 a dependency for ~40 lines costs more than it saves. Conformance is proved
 against committed vectors (tests/vectors/canonicalization.json), not against
@@ -51,16 +51,35 @@ def _utf16_order(key: str) -> bytes:
     return key.encode("utf-16-be")
 
 
+def _check_text(text: str, path: str, what: str) -> None:
+    """JSON text is Unicode scalar values; a lone surrogate has no UTF-8 form."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CanonicalError(
+            f"{path}: {what} contains a lone surrogate "
+            f"(U+{ord(text[exc.start]):04X}), which is not valid Unicode text"
+        ) from None
+
+
 def _prepare(value: Any, path: str = "$") -> Any:
     """Validate against the profile and impose JCS member order."""
-    if value is None or isinstance(value, (str, bool)):
+    if isinstance(value, str):
+        _check_text(value, path, "string")
+        return value
+
+    if value is None or isinstance(value, bool):
         return value  # bool first: it is an int subclass
 
     if isinstance(value, int):
         if not (MIN_SAFE_INT <= value <= MAX_SAFE_INT):
             raise CanonicalError(
-                f"{path}: integer {value} outside +/-(2**53-1); JCS number "
-                f"formatting is not guaranteed to agree beyond that range"
+                # The value itself is not echoed: str() of a very large int
+                # raises ValueError (sys.set_int_max_str_digits), which would
+                # escape callers that handle only CanonicalError.
+                f"{path}: integer outside +/-(2**53-1) "
+                f"({value.bit_length()} bits); JCS number formatting is not "
+                f"guaranteed to agree beyond that range"
             )
         return value
 
@@ -80,9 +99,15 @@ def _prepare(value: Any, path: str = "$") -> Any:
             if not isinstance(key, str):
                 raise CanonicalError(
                     f"{path}: object keys must be strings, got "
-                    f"{type(key).__name__} ({key!r})"
+                    f"{type(key).__name__}"
                 )
-        return {k: _prepare(value[k], f"{path}.{k}") for k in sorted(value, key=_utf16_order)}
+            _check_text(key, path, "object key")  # _utf16_order would raise
+        # Keys are quoted as JSON in the path, so "a.b", "a[0]", or a key with
+        # a newline or control character cannot be mistaken for nesting.
+        return {
+            k: _prepare(value[k], f"{path}[{json.dumps(k)}]")
+            for k in sorted(value, key=_utf16_order)
+        }
 
     raise CanonicalError(f"{path}: unsupported type {type(value).__name__}")
 
