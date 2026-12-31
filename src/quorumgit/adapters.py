@@ -140,6 +140,8 @@ RESULT_SOURCES = ("stdout_json", "stdout_jsonl", "out_file")
 SESSION_SOURCES = ("stdout_json", "stdout_jsonl", "none")
 MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 KILL_GRACE_SECONDS = 5.0
+# After the final signal: how long a process group is given to be seen empty.
+GROUP_EXIT_SECONDS = 5.0
 MAX_RECORD_BYTES = 64 * 1024 * 1024  # 64 MiB bounded record inspection cap
 _READ_CHUNK_BYTES = 64 * 1024
 _MAX_JSON_DEPTH = 128
@@ -1730,9 +1732,10 @@ class Invocation:
     ``reaped``    ``run`` collected its exit status.
     ``terminated``  ``run`` had to stop it (timeout or interruption).
     ``contained``   the return value of ``kill_group``: the agent's whole
-                  process group was stopped while its number was known to be
-                  the agent's. ``run`` asks for this on every path, including
-                  an agent that exited by itself.
+                  process group was signalled while its number was known to
+                  be the agent's, and nothing was then seen running in it.
+                  ``run`` asks for this on every path, including an agent
+                  that exited by itself.
     ``unchecked``   the agent exited by itself on a platform (Windows) where
                   nothing can be said about what it left running.
     """
@@ -1855,6 +1858,139 @@ def containment_problem() -> str | None:
     return None
 
 
+def _proc_hides_processes(mounts: str) -> bool:
+    """From the text of /proc/mounts: might /proc not show every process?
+
+    A /proc mounted with ``hidepid`` hides other users' processes from an
+    unprivileged reader, which are exactly the ones a group signal cannot
+    reach. Anything other than a plain process listing at /proc counts too.
+    """
+    found = False
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[1] != "/proc":
+            continue
+        if fields[2] != "proc":
+            return True
+        found = True
+        for option in fields[3].split(","):
+            if option.startswith("hidepid=") and option[len("hidepid="):] not in ("0", "off"):
+                return True
+    return not found
+
+
+def _proc_state(path: str) -> list[str] | None:
+    """The fields after the name in a /proc stat file: state, parent, group, ...
+    None if the process or thread has gone since it was listed."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def _linux_group(pgid: int) -> dict[int, bool] | None:
+    """Every process in group ``pgid`` that /proc shows, and whether it runs."""
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            if _proc_hides_processes(fh.read()):
+                return None
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return None  # this /proc describes some other set of processes
+        members: dict[int, bool] = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            fields = _proc_state(f"/proc/{name}/stat")
+            if fields is None or int(fields[2]) != pgid:
+                continue
+            running = fields[0] not in ("Z", "X")
+            if not running:
+                # A process whose first thread has exited is shown as a
+                # zombie while its other threads run on.
+                try:
+                    threads = os.listdir(f"/proc/{name}/task")
+                except (FileNotFoundError, ProcessLookupError):
+                    threads = []
+                for thread in threads:
+                    state = _proc_state(f"/proc/{name}/task/{thread}/stat")
+                    if state is not None and state[0] not in ("Z", "X"):
+                        running = True
+                        break
+            members[int(name)] = running
+        return members
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_PS = "/bin/ps"
+
+
+def _ps_group(pgid: int) -> dict[int, bool] | None:
+    """The same from ``ps``, which on macOS lists every user's processes."""
+    try:
+        listed = subprocess.run(
+            [_PS, "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False,
+            timeout=GROUP_EXIT_SECONDS, env={"LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed.returncode != 0:
+        return None
+    members: dict[int, bool] = {}
+    for line in listed.stdout.decode("ascii", errors="replace").splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < 2 or not (fields[0].isdigit() and fields[1].isdigit()):
+            return None  # not the listing that was asked for
+        if int(fields[1]) != pgid:
+            continue
+        if len(fields) < 3:
+            return None
+        members[int(fields[0])] = not fields[2].startswith("Z")
+    return members
+
+
+def _live_group_members(pgid: int) -> list[int] | None:
+    """The processes still running in process group ``pgid``, whoever owns
+    them; or None if that cannot be established.
+
+    Only meaningful while the caller holds the group's leader uncollected:
+    the leader must itself appear in the listing, exited or not, or the
+    answer is None. Sends no signal. A group signal says nothing about this:
+    it succeeds when it reaches any one member, and reports no error for
+    members it may not signal (another user's, such as an agent's ``sudo``
+    helper).
+    """
+    if sys.platform.startswith("linux"):
+        members = _linux_group(pgid)
+    elif sys.platform == "darwin":
+        members = _ps_group(pgid)
+    else:
+        members = None  # no listing has been qualified for this platform
+    if members is None or pgid not in members:
+        return None
+    return sorted(pid for pid, running in members.items() if running)
+
+
+def _group_emptied(pgid: int, deadline: float) -> bool:
+    """Wait until nothing is seen running in the group. False if something
+    still is at the deadline, or as soon as that cannot be established."""
+    pause = 0.01
+    while True:
+        running = _live_group_members(pgid)
+        if running is None:
+            return False
+        if not running:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(pause)
+        pause = min(pause * 2, 0.1)
+
+
 def _held(proc: subprocess.Popen) -> bool:
     """Is the process, right now, this process's own uncollected child, and
     bound to stay that way until this process collects it?"""
@@ -1874,13 +2010,21 @@ def kill_group(proc: subprocess.Popen) -> bool:
     unless it answers that the child is still this process's own and SIGCHLD
     is at its default (so the child stays uncollected once it exits).
 
-    Returns True only when the whole group was killed and the child was
-    still held after the last signal, which shows it was held for every one.
-    Returns False, having sent nothing further and without waiting, as soon
-    as that cannot be established; and always on Windows, which offers no way
-    to bind a kill to a process's descendants, so only the process itself is
-    terminated, through the handle this caller holds. A caller must treat
-    False as "something may still be running", never as an error to retry.
+    A signal that was sent is not a group that was stopped: a group signal
+    succeeds if it reaches any one member and skips, without an error, the
+    members this process may not signal. So after the last signal the group
+    is listed, while the uncollected child still pins its number, until
+    nothing is seen running in it.
+
+    Returns True only when nothing was left running in the group and the
+    child was still held after all of that, which shows it was held for
+    every signal and for the listing. Returns False, having sent nothing
+    further, as soon as any of it cannot be established; and always on
+    Windows, which offers no way to bind a kill to a process's descendants,
+    so only the process itself is terminated, through the handle this caller
+    holds. A caller must treat False as "something may still be running",
+    never as an error to retry. This never waits without a bound for a
+    process it has not been able to stop.
     """
     # sys.platform (not os.name) so type checkers narrow per platform.
     if sys.platform == "win32":
@@ -1917,11 +2061,18 @@ def kill_group(proc: subprocess.Popen) -> bool:
         os.killpg(proc.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+    # Neither the signals' success nor the errors ignored above say what is
+    # left: only the listing does.
+    deadline = time.monotonic() + GROUP_EXIT_SECONDS
+    emptied = _group_emptied(proc.pid, deadline)
+    exited = wait_unreaped(proc, max(0.0, deadline - time.monotonic()))
     if not _held(proc):
         proc.poll()
         return False
+    if not exited:
+        return False  # still running after SIGKILL: not waited for
     proc.wait()
-    return True
+    return emptied
 
 
 def wait_unreaped(proc: subprocess.Popen, timeout: float) -> bool:
