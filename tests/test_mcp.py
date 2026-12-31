@@ -400,6 +400,34 @@ def test_late_manual_reply_refuses_and_persists_closure(env):
     )
 
 
+def test_late_manual_reply_after_turn_limit_refuses_and_persists_closure(env):
+    cfg, conn = env
+    _room(conn)
+    alpha = _server(cfg, conn, "alpha")
+    delivery = _ok(alpha, "room_list")["rooms"][0]["pending_delivery_id"]
+    conn.execute("UPDATE rooms SET turns_reserved = max_turns WHERE name = 'r1'")
+    conn.commit()
+
+    assert "closed (turn_limit) before the reply" in _refused(
+        alpha, "room_reply", room="r1", delivery_id=delivery, text=f"too late\n{GO}",
+    )
+    view = rooms.show(conn, "r1")
+    assert (view["room"]["status"], view["room"]["outcome"]) == ("closed", "turn_limit")
+    assert "reason" not in view["room"]["outcome_detail"]  # the turn limit, not a deadline
+    assert view["live_delivery"] is None
+    assert [message for message in view["messages"] if message["turn"]] == []
+    assert rooms.alerts(conn) == []
+    events = audit.events(conn, limit=10)
+    assert [e["detail"]["outcome"] for e in events
+            if e["event_type"] == "room.closed"] == ["turn_limit"]
+    assert any(
+        e["event_type"] == "mcp.call"
+        and e["detail"]["tool"] == "room_reply"
+        and e["detail"]["outcome"] == "refused"
+        for e in events
+    )
+
+
 def test_stale_duplicate_or_out_of_turn_replies_are_refused(env):
     cfg, conn = env
     _room(conn)
