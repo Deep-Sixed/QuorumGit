@@ -295,7 +295,8 @@ def test_invocation_reports_what_became_of_the_process(cfg, workdir):
 
     missing = adapters.Invocation()
     absent = _install(cfg, "fake-absent", _profile_text("json").replace(
-        f"executable = '{sys.executable}'", "executable = '/nonexistent/agent-cli'"))
+        f"executable = '{sys.executable}'",
+        f"executable = '{workdir / 'no-such-agent-cli'}'"))  # absolute, and absent
     with pytest.raises(adapters.InvocationFailed):
         adapters.run(absent, "x", workdir=workdir, invocation=missing)
     assert (missing.stage, missing.pid) == ("not_started", None)
