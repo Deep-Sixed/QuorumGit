@@ -300,6 +300,11 @@ class Dispatcher:
     def _settle(self, settle: Callable[[], TurnResult | None]) -> list[TurnResult]:
         begin_immediate(self.conn)
         try:
+            # Checked inside the transaction that settles: a dispatcher whose
+            # lease expired may have been replaced, and what it finds then is
+            # its successor's live work, not something left behind.
+            if not self._holds_lease():
+                raise LeaseLost(LEASE_LOST)
             result = settle()
         except BaseException:
             self.conn.rollback()
