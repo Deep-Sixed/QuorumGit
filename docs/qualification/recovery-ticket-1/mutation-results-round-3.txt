@@ -1,0 +1,204 @@
+Mutation testing, round 3: source tree of commit d720fbc (unchanged since).
+Each mutant removes or weakens one guard; 'by' names the first test that then fails.
+Mutants 1-83 are rounds 1 and 2 (one retired, see the README); 84-99 are new.
+
+01 KILLED   recovery signals the recorded pid
+       by test_every_unestablished_identity_is_settled_unverified_without_a_signal[malformed]  (12s)
+02 KILLED   recovery signals the legacy stored number
+       by test_recovery_does_not_kill_the_process_holding_a_stored_number  (2s)
+03 KILLED   recovery classifies a gone dispatcher's worker as complete
+       by test_recovery_reports_a_worker_whose_room_closed_after_the_dispatcher_died  (2s)
+04 KILLED   recovery classifies a legacy claim as complete
+       by test_requeue_after_unverified_cleanup_requires_acknowledgement  (2s)
+05 KILLED   recovery ignores workers of cancelled deliveries (only claimed ones)
+       by test_recovery_reports_a_worker_whose_room_closed_after_the_dispatcher_died  (2s)
+06 KILLED   recovery raises no alert for an unaccounted process on a stale delivery
+       by test_recovery_reports_a_worker_whose_room_closed_after_the_dispatcher_died  (2s)
+07 KILLED   recovery does not roll back a half-settled worker
+       by test_recovery_settles_each_worker_in_one_transaction  (3s)
+08 KILLED   recovery re-settles a worker that was already ended
+       by test_a_worker_listed_twice_is_settled_once  (3s)
+09 KILLED   recovery aborts on a claim settled since it was listed
+       by test_recovery_skips_a_claim_settled_since_it_was_listed  (3s)
+10 KILLED   recovery skips claims without a worker record
+       by test_recovery_does_not_kill_the_process_holding_a_stored_number  (1s)
+11 KILLED   a claim with an unsettled worker is settled as if it had none
+       by test_a_worker_opened_after_the_first_pass_is_settled_as_a_worker  (3s)
+12 KILLED   claim keeps the previous claim's stored number
+       by test_a_retry_does_not_inherit_the_previous_attempts_process_number  (1s)
+13 KILLED   worker updates accept any invocation marker
+       by test_worker_updates_are_bound_to_the_exact_invocation  (12s)
+14 KILLED   open_worker does not require a current claim
+       by test_worker_updates_are_bound_to_the_exact_invocation  (12s)
+15 KILLED   a process can be recorded twice
+       by test_worker_updates_are_bound_to_the_exact_invocation  (11s)
+16 KILLED   ending a worker twice overwrites the first settlement
+       by test_a_successors_settlement_stands_when_the_old_dispatcher_reports_late[False]  (2s)
+17 KILLED   fail() retries an invocation whose cleanup is unverified
+       by test_an_uncontained_timeout_is_unverified_and_needs_acknowledgement  (5s)
+18 KILLED   fail() treats an unsettled worker as verified
+       by test_an_unsettled_invocation_is_never_retried_automatically  (12s)
+19 KILLED   requeue needs no acknowledgement
+       by test_requeue_after_unverified_cleanup_requires_acknowledgement  (2s)
+20 KILLED   requeue does not record the acknowledgement
+       by test_requeue_after_unverified_cleanup_requires_acknowledgement  (2s)
+21 KILLED   requeue allowed while a worker record is unsettled
+       by test_requeue_is_refused_while_a_worker_record_is_unsettled  (3s)
+22 KILLED   requeue ignores unverified workers already... treats acknowledged as pending forever
+       by test_requeue_after_unverified_cleanup_requires_acknowledgement  (2s)
+23 KILLED   no lease check in the claim transaction
+       by test_a_claim_is_not_kept_if_the_lease_went_before_it  (2s)
+24 KILLED   no lease check before starting the agent
+       by test_a_dispatcher_that_lost_its_lease_does_not_start_the_agent  (2s)
+25 KILLED   lease check before start has no margin
+       by test_an_agent_is_not_started_under_a_lease_it_would_outlive  (2s)
+26 KILLED   no lease check when recording the started agent
+       by test_an_agent_started_as_the_lease_is_lost_is_stopped_at_once  (6s)
+27 KILLED   lease check ignores who holds it
+       by test_a_dispatcher_that_lost_its_lease_does_not_start_the_agent  (2s)
+28 KILLED   lease check ignores expiry
+       by test_an_agent_is_not_started_under_a_lease_it_would_outlive  (2s)
+29 KILLED   before_start is not called by run()
+       by test_a_dispatcher_that_lost_its_lease_does_not_start_the_agent  (2s)
+30 KILLED   an uncontained kill is recorded as complete
+       by test_an_uncontained_timeout_is_unverified_and_needs_acknowledgement  (5s)
+31 KILLED   an unreaped process is recorded as complete
+       by test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen3-expected3]  (7s)
+32 KILLED   an unknown start is recorded as not started
+       by test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen1-expected1]  (7s)
+33 KILLED   no alert for an unverified cleanup on a cancelled delivery
+       by test_an_uncontained_timeout_in_a_closed_room_still_alerts  (7s)
+34 KILLED   the worker record is not closed when a result is stale
+       by test_an_uncontained_timeout_in_a_closed_room_still_alerts  (7s)
+35 KILLED   a late report overrides a successor's settlement in alerts
+       by test_a_successors_settlement_stands_when_the_old_dispatcher_reports_late[False]  (2s)
+36 KILLED   kill_group signals a process it has already reaped
+       by test_a_reaped_process_is_not_signalled_even_if_its_number_is_a_child_again  (24s)
+37 KILLED   kill_group reaps before the final SIGKILL (the baseline defect)
+       by test_an_agent_started_as_the_lease_is_lost_is_stopped_at_once  (2s)
+38 KILLED   kill_group skips the final SIGKILL
+       by test_kill_group_never_signals_a_group_whose_leader_it_has_reaped  (19s)
+39 KILLED   kill_group reports containment it did not achieve (reaped)
+       by test_kill_group_sends_nothing_for_a_process_already_reaped  (14s)
+40 KILLED   wait_unreaped collects the process
+       by test_an_agent_started_as_the_lease_is_lost_is_stopped_at_once  (2s)
+41 KILLED   version probe leaves what remains of the group running
+       by test_version_probe_stops_what_its_command_leaves_in_its_group  (19s)
+42 KILLED   the agent's timeout restarts after on_start
+       by test_timeout_is_measured_from_the_start_of_the_process  (39s)
+43 KILLED   a timeout is reported as contained whatever kill_group said
+       by test_an_uncontained_timeout_is_unverified_and_needs_acknowledgement  (5s)
+44 KILLED   an interrupted run is not marked terminated
+       by test_an_agent_started_as_the_lease_is_lost_is_stopped_at_once  (2s)
+45 KILLED   schema: a worker can be opened for a claim that is not current
+       by test_a_worker_record_can_only_be_opened_for_a_current_claim[statement0]  (12s)
+46 KILLED   schema: a worker can be opened already running
+       by test_a_worker_record_can_only_be_opened_for_a_current_claim[statement1]  (12s)
+47 KILLED   schema: a recorded pid can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET pid = 1]  (12s)
+48 KILLED   schema: a recorded process start can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET process_start = '1']  (12s)
+49 KILLED   schema: the invocation marker can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET invocation = 'aaaaaaaaaaaaaaaaaaaaaaaa  (12s)
+50 KILLED   schema: the fence can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET fence = fence + 1]  (12s)
+51 KILLED   schema: the host identity can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET host_id = 'elsewhere']  (12s)
+52 KILLED   schema: the boot identity can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET boot_id = 'elsewhere']  (12s)
+53 KILLED   schema: the pid namespace can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET pid_namespace = 'elsewhere']  (12s)
+54 KILLED   schema: launched_by can be changed
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET launched_by = 'someone']  (12s)
+55 KILLED   schema: an ended worker's cleanup can be upgraded
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET cleanup = 'complete']  (12s)
+56 KILLED   schema: an ended worker can be reopened
+       by test_the_state_machine_holds_without_the_other_guards  (12s)
+57 KILLED   schema: an ended worker's reason can be rewritten
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET end_reason = 'exited']  (12s)
+58 KILLED   schema: an ended worker's detail can be rewritten
+       by test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET detail = '{"x":1}']  (12s)
+59 KILLED   schema: an acknowledgement can be repeated
+       by test_an_unverified_cleanup_is_acknowledged_once_and_a_complete_one_never  (12s)
+60 KILLED   schema: a running worker can go back to launching
+       by test_the_state_machine_holds_without_the_other_guards  (12s)
+61 KILLED   schema: worker rows can be deleted
+       by test_an_ended_worker_record_cannot_be_rewritten[DELETE FROM room_workers]  (12s)
+62 KILLED   schema: a complete cleanup can be acknowledged
+       by test_a_complete_cleanup_cannot_be_acknowledged  (12s)
+63 KILLED   schema: two worker records for one claim
+       by test_worker_updates_are_bound_to_the_exact_invocation  (12s)
+64 KILLED   F7: kill_group trusts Popen.returncode alone before the first signal
+       by test_kill_group_sends_nothing_for_a_process_already_reaped  (14s)
+65 KILLED   F7: kill_group waits for a process it refused to signal
+       by test_kill_group_does_not_signal_a_running_child_it_cannot_pin  (20s)
+66 KILLED   F7: a child that is no longer waitable counts as exited (the candidate's defect)
+       by test_kill_group_sends_nothing_once_something_else_has_collected_the_child  (14s)
+67 KILLED   F7: the SIGCHLD disposition is not part of 'held'
+       by test_kill_group_does_not_signal_a_running_child_it_cannot_pin  (20s)
+68 KILLED   F7: a SIGCHLD handler counts as the default
+       by test_a_sigchld_handler_is_not_trusted_to_keep_exited_children  (20s)
+69 KILLED   F7: no check immediately before the final SIGKILL
+       by test_a_child_lost_during_the_grace_period_is_not_sent_the_final_signal  (20s)
+70 KILLED   F7: no check after the final SIGKILL (containment claimed without it)
+       by test_an_empty_listing_does_not_stand_in_for_holding_the_child  (22s)
+71 KILLED   F7: wait_unreaped waits on for a child that is gone
+       by test_a_reaped_process_is_not_signalled_even_if_its_number_is_a_child_again  (14s)
+72 KILLED   F7: containment_problem ignores the SIGCHLD disposition
+       by test_the_dispatcher_refuses_to_run_where_it_cannot_contain_agents  (9s)
+73 KILLED   F7: the dispatcher starts without the containment check
+       by test_the_dispatcher_refuses_to_run_where_it_cannot_contain_agents  (9s)
+74 KILLED   F7: a turn starts without the containment check
+       by test_a_turn_is_not_started_once_containment_is_lost  (9s)
+75 KILLED   F7: an agent whose exit status was lost is taken as successful
+       by test_an_agent_whose_exit_status_was_lost_is_not_taken_at_its_word[False]  (25s)
+76 KILLED   F7: a timeout that stopped nothing is reported like one that did
+       by test_a_timeout_that_cannot_be_enforced_safely_is_reported_not_claimed  (28s)
+77 KILLED   F8: run() collects the agent before its group is dealt with (communicate)
+       by test_a_retry_never_starts_beside_the_failed_attempts_descendant  (7s)
+78 KILLED   F8: the group is not stopped at a normal exit, but reported as if it were
+       by test_a_retry_never_starts_beside_the_failed_attempts_descendant  (7s)
+79 KILLED   F8: an exit whose group could not be checked is recorded as complete
+       by test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen4-expected4]  (7s)
+80 KILLED   F8: no alert when a reply is kept with unverified cleanup
+       by test_a_reply_is_kept_but_alerted_when_its_process_group_could_not_be_checked  (8s)
+81 KILLED   F8: the agent is not waited for once its streams close
+       by test_an_agent_that_closes_its_streams_and_keeps_running_still_times_out  (27s)
+82 KILLED   F9: recovery settles without checking the lease
+       by test_recovery_stops_when_a_successor_has_settled_what_it_listed  (3s)
+83 KILLED   F9: the lease is checked before, not inside, the settling transaction
+       by test_the_lease_is_checked_inside_the_transaction_that_settles  (9s)
+84 KILLED   F10: containment is reported without looking at what is left in the group
+       by test_a_retry_does_not_start_beside_a_member_the_group_kill_did_not_reach  (9s)
+85 KILLED   F10: a group that cannot be listed counts as empty
+       by test_a_group_that_cannot_be_listed_is_not_reported_contained  (23s)
+86 KILLED   F10: the group is not given time to empty after the final signal
+       by test_the_group_is_given_time_to_empty_and_no_longer  (20s)
+87 KILLED   F10: the listing does not require the leader to be there
+       by test_the_listing_is_refused_once_the_leader_is_no_longer_there_to_pin_the_group  (23s)
+88 KILLED   F10: exited and running members are confused
+       by test_an_agent_started_as_the_lease_is_lost_is_stopped_at_once  (12s)
+89 KILLED   F10: a process whose first thread has exited counts as gone
+       by test_a_member_whose_first_thread_has_exited_is_still_running  (25s)
+90 KILLED   F10: a /proc that hides other users' processes is trusted
+       by test_a_proc_that_cannot_be_trusted_makes_the_listing_unusable[hidden]  (24s)
+91 KILLED   F10: a hidepid option is not recognised
+       by test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=2 0 0\n-True]  (24s)
+92 KILLED   F10: something that is not a process listing at /proc is trusted
+       by test_a_proc_that_hides_other_users_processes_is_not_trusted[tmpfs /proc tmpfs rw 0 0\n-True]  (25s)
+93 KILLED   F10: a missing /proc mount counts as a usable listing
+       by test_a_proc_that_hides_other_users_processes_is_not_trusted[sysfs /sys sysfs rw 0 0\n-True]  (25s)
+94 KILLED   F10: a /proc describing other processes is trusted
+       by test_a_proc_that_cannot_be_trusted_makes_the_listing_unusable[foreign]  (24s)
+95 KILLED   F10: kill_group waits without bound for a leader its signals did not stop
+       by test_kill_group_does_not_wait_for_a_leader_its_signals_did_not_stop  (38s)
+96 KILLED   F10: ps does not tell an exited member from a running one
+       by test_the_ps_listing_tells_running_members_from_exited_ones  (24s)
+97 KILLED   Windows: an exit that cannot be checked is recorded as complete (and retried)
+       by test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen6-expected6]  (7s)
+98 KILLED   Windows: every successful turn raises an alert
+       by test_a_reply_is_kept_without_an_alert_where_no_exit_can_be_verified  (9s)
+99 KILLED   Windows: a POSIX exit that could not be verified is passed off as merely unchecked
+       by test_an_uncontained_timeout_in_a_closed_room_still_alerts  (7s)
+
+99 killed, 0 survived, of 99

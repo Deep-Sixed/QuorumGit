@@ -65,6 +65,7 @@ REQUIRED_TABLES = (
     "dispatcher_leases",
     "room_alerts",
     "mcp_tokens",
+    "room_workers",
 )
 
 # Engine-level governance rules. A store missing any of these would still
@@ -94,6 +95,11 @@ REQUIRED_TRIGGERS = (
     "room_alerts_no_delete",
     "mcp_tokens_revoke_only",
     "mcp_tokens_no_delete",
+    "room_workers_require_current_claim",
+    "room_workers_identity_is_immutable",
+    "room_workers_valid_transition",
+    "room_workers_ended_is_final",
+    "room_workers_no_delete",
 )
 
 

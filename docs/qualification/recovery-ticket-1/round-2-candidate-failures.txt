@@ -1,0 +1,35 @@
+Round 2 regression tests (commit fab5379) run against the candidate that failed verification,
+cdfd600d133620a02ef5082d4ace2b33c89523a8 (its source tree, with tests/fake_agent.py,
+tests/test_process_cleanup.py and tests/test_recovery_hardening.py from fab5379).
+Linux, Python 3.14.8: pytest tests/test_process_cleanup.py tests/test_recovery_hardening.py --tb=no -rf
+
+.......FFFFFFFFFFFF.F...................F....F.....F.FF...FFFFFFFFF...................................                                                                                                                                                       [100%]
+===================================================================================================================== short test summary info ======================================================================================================================
+FAILED tests/test_process_cleanup.py::test_kill_group_sends_nothing_once_the_kernel_has_collected_the_child - AssertionError: a number the kernel had released was signalled
+FAILED tests/test_process_cleanup.py::test_kill_group_sends_nothing_once_something_else_has_collected_the_child - AssertionError: a collected child's number was signalled
+FAILED tests/test_process_cleanup.py::test_kill_group_does_not_signal_a_running_child_it_cannot_pin - AssertionError: assert [('killpg', 1....SIGKILL: 9>)] == []
+FAILED tests/test_process_cleanup.py::test_a_child_lost_during_the_grace_period_is_not_sent_the_final_signal - AssertionError: assert True is False
+FAILED tests/test_process_cleanup.py::test_a_child_lost_as_the_final_signal_is_sent_is_not_reported_contained - AssertionError: assert True is False
+FAILED tests/test_process_cleanup.py::test_a_sigchld_handler_is_not_trusted_to_keep_exited_children - AttributeError: module 'quorumgit.adapters' has no attribute 'containment_problem'
+FAILED tests/test_process_cleanup.py::test_wait_unreaped_and_kill_group_agree_on_a_child_that_is_gone - AssertionError: assert True is False
+FAILED tests/test_process_cleanup.py::test_containment_is_refused_where_exited_children_are_not_kept - AttributeError: module 'quorumgit.adapters' has no attribute 'containment_problem'
+FAILED tests/test_process_cleanup.py::test_a_normal_exit_stops_what_is_left_of_the_agents_process_group[False] - AssertionError: condition never became true
+FAILED tests/test_process_cleanup.py::test_a_normal_exit_stops_what_is_left_of_the_agents_process_group[True] - AssertionError: condition never became true
+FAILED tests/test_process_cleanup.py::test_an_agent_whose_exit_status_was_lost_is_not_taken_at_its_word[False] - AssertionError: Regex pattern did not match.
+FAILED tests/test_process_cleanup.py::test_an_agent_whose_exit_status_was_lost_is_not_taken_at_its_word[True] - Failed: DID NOT RAISE InvocationFailed
+FAILED tests/test_process_cleanup.py::test_a_timeout_that_cannot_be_enforced_safely_is_reported_not_claimed - AssertionError: Regex pattern did not match.
+FAILED tests/test_recovery_hardening.py::test_recovery_stops_when_a_successor_has_settled_what_it_listed - Failed: DID NOT RAISE DispatcherError
+FAILED tests/test_recovery_hardening.py::test_an_uncontained_timeout_is_unverified_and_needs_acknowledgement - AssertionError: assert 'is no longer running' in 'alpha exceeded 2s; process 1589 stopped; its descendants, if any, were not and may still be runn...
+FAILED tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen4-expected4] - AssertionError: assert ('complete', 'exited') == ('unverified', 'exited')
+FAILED tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen6-expected6] - TypeError: Invocation.__init__() got an unexpected keyword argument 'unchecked'
+FAILED tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen7-expected7] - TypeError: Invocation.__init__() got an unexpected keyword argument 'unchecked'
+FAILED tests/test_recovery_hardening.py::test_a_retry_never_starts_beside_the_failed_attempts_descendant - AssertionError: the retry started while the first attempt's descendant was running
+FAILED tests/test_recovery_hardening.py::test_a_failed_turn_is_not_retried_when_its_process_group_could_not_be_checked - AssertionError: assert [('alpha', 'r...a', 'failed')] == [('alpha', 'uncertain')]
+FAILED tests/test_recovery_hardening.py::test_a_reply_is_kept_but_alerted_when_its_process_group_could_not_be_checked - AssertionError: assert ['complete', 'complete'] == ['unverified', 'unverified']
+FAILED tests/test_recovery_hardening.py::test_the_dispatcher_refuses_to_run_where_it_cannot_contain_agents - Failed: DID NOT RAISE DispatcherError
+FAILED tests/test_recovery_hardening.py::test_a_turn_is_not_started_once_containment_is_lost - Failed: DID NOT RAISE DispatcherError
+FAILED tests/test_recovery_hardening.py::test_recovery_by_a_dispatcher_that_lost_its_lease_touches_nothing - Failed: DID NOT RAISE DispatcherError
+FAILED tests/test_recovery_hardening.py::test_the_lease_is_checked_inside_the_transaction_that_settles - Failed: DID NOT RAISE DispatcherError
+FAILED tests/test_recovery_hardening.py::test_recovery_does_not_act_on_a_lease_that_has_expired - Failed: DID NOT RAISE DispatcherError
+FAILED tests/test_recovery_hardening.py::test_recovery_stops_as_soon_as_the_lease_is_taken_over - Failed: DID NOT RAISE DispatcherError
+27 failed, 75 passed in 33.19s

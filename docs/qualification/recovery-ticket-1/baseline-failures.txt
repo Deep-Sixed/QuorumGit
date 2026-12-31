@@ -1,0 +1,157 @@
+New regression tests run against the unchanged baseline 8dc2f03 (Linux, Python 3.14.8).
+Result: 76 failed, 0 passed. Each test is followed by the reason it failed.
+Tests of the defects fail on the defective behaviour itself; tests of the new
+records and the acknowledgement fail because those do not exist on the baseline.
+
+tests/test_process_cleanup.py::test_kill_group_never_signals_a_group_whose_leader_it_has_reaped
+    AssertionError: a signal was sent to the group after its leader was reaped: [(<Signals.SIGTERM: 15>, None), (<Signals.SIGKILL: 9>, -15)]
+tests/test_process_cleanup.py::test_kill_group_sends_nothing_for_a_process_already_reaped
+    AssertionError: a reaped process's number was signalled
+tests/test_process_cleanup.py::test_version_probe_does_not_signal_a_process_it_has_reaped
+    AssertionError: assert [('killpg', 1....SIGKILL: 9>)] == []
+tests/test_process_cleanup.py::test_wait_unreaped_leaves_the_process_uncollected
+    AttributeError: module 'quorumgit.adapters' has no attribute 'wait_unreaped'
+tests/test_process_cleanup.py::test_wait_unreaped_times_out_on_a_running_process
+    AttributeError: module 'quorumgit.adapters' has no attribute 'wait_unreaped'
+tests/test_recovery_hardening.py::test_recovery_does_not_kill_the_process_holding_a_stored_number
+    AssertionError: recovery killed an unrelated process
+tests/test_recovery_hardening.py::test_recovery_sends_no_signal_of_any_kind
+    AssertionError: assert [('killpg', 2...0000, 0), ...] == []
+tests/test_recovery_hardening.py::test_no_helper_that_signals_by_stored_number_remains
+    AssertionError: assert not True
+tests/test_recovery_hardening.py::test_a_retry_does_not_inherit_the_previous_attempts_process_number
+    assert 4242 is None
+tests/test_recovery_hardening.py::test_a_requeued_delivery_does_not_inherit_a_process_number
+    assert 4242 is None
+tests/test_recovery_hardening.py::test_recovery_reports_a_worker_whose_room_closed_after_the_dispatcher_died
+    AssertionError: assert [] == ['uncertain']
+tests/test_recovery_hardening.py::test_recovery_survives_a_room_closed_while_it_runs
+    quorumgit.rooms.StaleResult: Delivery 1 is cancelled at fence 1; a result for fence 1 is stale.
+tests/test_recovery_hardening.py::test_a_dispatcher_that_lost_its_lease_does_not_start_the_agent
+    AssertionError: an agent was started without the lease
+tests/test_recovery_hardening.py::test_an_agent_is_not_started_under_a_lease_it_would_outlive
+    Failed: DID NOT RAISE DispatcherError
+tests/test_recovery_hardening.py::test_a_claim_is_not_kept_if_the_lease_went_before_it
+    AssertionError: assert not True
+tests/test_recovery_hardening.py::test_an_agent_started_as_the_lease_is_lost_is_stopped_at_once
+    Failed: DID NOT RAISE DispatcherError
+tests/test_recovery_hardening.py::test_a_successors_settlement_stands_when_the_old_dispatcher_reports_late[True]
+    Failed: DID NOT RAISE DispatcherError
+tests/test_recovery_hardening.py::test_a_successors_settlement_stands_when_the_old_dispatcher_reports_late[False]
+    Failed: DID NOT RAISE DispatcherError
+tests/test_recovery_hardening.py::test_requeue_after_unverified_cleanup_requires_acknowledgement
+    Failed: DID NOT RAISE RoomError
+tests/test_recovery_hardening.py::test_cli_requeue_needs_the_acknowledgement_flag
+    AssertionError: assert 'may still be running' in '1\tr\tuncertain\tOPEN\tdispatcher stopped while this turn was running\n'
+tests/test_recovery_hardening.py::test_only_owner_or_operator_can_acknowledge
+    TypeError: requeue() got an unexpected keyword argument 'acknowledge_unverified_cleanup'
+tests/test_recovery_hardening.py::test_recovery_is_idempotent
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_recovery_settles_each_worker_in_one_transaction
+    AssertionError: assert 'uncertain' == 'claimed'
+tests/test_recovery_hardening.py::test_recovery_skips_a_claim_settled_since_it_was_listed
+    quorumgit.rooms.StaleResult: Delivery 1 is uncertain at fence 1; a result for fence 1 is stale.
+tests/test_recovery_hardening.py::test_a_worker_opened_after_the_first_pass_is_settled_as_a_worker
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_a_worker_listed_twice_is_settled_once
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_ending_a_worker_twice_keeps_the_first_settlement
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_requeue_is_refused_while_a_worker_record_is_unsettled
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_uncontained_timeout_is_unverified_and_needs_acknowledgement
+    AssertionError: assert 'descendants' in 'alpha exceeded 2s; process group 20056 killed.'
+tests/test_recovery_hardening.py::test_an_uncontained_timeout_in_a_closed_room_still_alerts
+    AssertionError: assert [] == ['uncertain']
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen0-expected0]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen1-expected1]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen2-expected2]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen3-expected3]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen4-expected4]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen5-expected5]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen6-expected6]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen7-expected7]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'cleanup_of'
+tests/test_recovery_hardening.py::test_each_invocation_gets_its_own_record
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_a_completed_turn_ends_its_record_as_complete
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_a_timed_out_turn_records_what_cleanup_could_establish
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_a_missing_profile_starts_no_process_and_leaves_no_record
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_worker_updates_are_bound_to_the_exact_invocation
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_unverified_invocation_is_never_retried_automatically
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_unsettled_invocation_is_never_retried_automatically
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_every_unestablished_identity_is_settled_unverified_without_a_signal[legacy]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'host_identity'
+tests/test_recovery_hardening.py::test_every_unestablished_identity_is_settled_unverified_without_a_signal[never_recorded]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'host_identity'
+tests/test_recovery_hardening.py::test_every_unestablished_identity_is_settled_unverified_without_a_signal[malformed]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'host_identity'
+tests/test_recovery_hardening.py::test_every_unestablished_identity_is_settled_unverified_without_a_signal[other_host]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'host_identity'
+tests/test_recovery_hardening.py::test_every_unestablished_identity_is_settled_unverified_without_a_signal[other_namespace]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'host_identity'
+tests/test_recovery_hardening.py::test_every_unestablished_identity_is_settled_unverified_without_a_signal[live_lookalike]
+    AttributeError: module 'quorumgit.dispatcher' has no attribute 'host_identity'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[DELETE FROM room_workers]
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET pid = 1]
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET process_start = '1']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET invocation = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET fence = fence + 1]
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET host_id = 'elsewhere']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET boot_id = 'elsewhere']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET pid_namespace = 'elsewhere']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET launched_by = 'someone']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET cleanup = 'complete']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET state = 'running', cleanup = NULL, ended_at = NULL, end_reason = NULL]
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET end_reason = 'exited']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_ended_worker_record_cannot_be_rewritten[UPDATE room_workers SET detail = '{"x":1}']
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_an_unverified_cleanup_is_acknowledged_once_and_a_complete_one_never
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_a_complete_cleanup_cannot_be_acknowledged
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_a_worker_record_can_only_be_opened_for_a_current_claim[statement0]
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_a_worker_record_can_only_be_opened_for_a_current_claim[statement1]
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_a_worker_record_can_only_be_opened_for_a_current_claim[INSERT INTO room_workers (delivery_id, fence, invocation, launched_by) VALUES (1, 1, 'short', 'd1')]
+    sqlite3.OperationalError: no such table: room_workers
+tests/test_recovery_hardening.py::test_the_state_machine_holds_without_the_other_guards
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_a_running_worker_cannot_go_back_or_change_its_process
+    AttributeError: module 'quorumgit.rooms' has no attribute 'open_worker'
+tests/test_recovery_hardening.py::test_upgrade_from_014_carries_no_process_number_into_recovery
+    AssertionError: assert [] == ['015_room_workers.sql']
+tests/test_recovery_hardening.py::test_contract_requires_the_worker_table_and_its_triggers
+    sqlite3.OperationalError: no such trigger: room_workers_ended_is_final
+tests/test_adapters.py::test_timeout_is_measured_from_the_start_of_the_process
+    assert (14318.661047652 - 14315.156709843) < 3.2
+tests/test_adapters.py::test_before_start_can_refuse_the_launch
+    AttributeError: module 'quorumgit.adapters' has no attribute 'Invocation'. Did you mean: 'Isolation'?
+tests/test_adapters.py::test_invocation_reports_what_became_of_the_process
+    AttributeError: module 'quorumgit.adapters' has no attribute 'Invocation'. Did you mean: 'Isolation'?

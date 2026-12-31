@@ -13,7 +13,11 @@ Reads the prompt from stdin and answers according to MODE:
   crash       prints to stderr and exits 3
   jsonfail    an is_error JSON object on stdout, nothing on stderr, exit 1
   lost        with --resume: "no session found" on stderr, exit 1
-  hang        sleeps far beyond any test timeout
+  hang        sleeps far beyond any test timeout ($FAKE_HANG_SECONDS, default 600)
+  mute        closes its output streams, then sleeps like hang
+  linger      starts a child in its own process group with its streams
+              redirected, writes the child's pid to --pidfile, then exits 3
+              (or, with $FAKE_LINGER_OK, replies normally)
   spawn       starts a grandchild that sleeps, writes its pid to --pidfile, then hangs
   env         replies with which FAKE_* environment variables are present
   usage       replies OK with token counters, the way CLIs report usage: per
@@ -30,7 +34,10 @@ records its session under its home directory.
   talk        a room participant: saves each prompt to $FAKE_PROMPT_DIR as
               <FAKE_NAME>-<n>.txt and answers its n-th call with the n-th entry
               of $FAKE_STATUSES (comma-separated, last entry repeats):
-              CONTINUE / CONSENSUS / BLOCKED, or HANG, CRASH, LOST (fail a
+              CONTINUE / CONSENSUS / BLOCKED, or HANG, CRASH, LINGER (crash
+              leaving a child running in its process group; its pid goes to
+              linger.<FAKE_NAME>.<n>.pid, and a later call that finds it
+              still running writes overlap.<FAKE_NAME>.<n>), LOST (fail a
               resume as if the session were gone), NOSTATUS, SLOW (wait
               $FAKE_SLOW_SECONDS, default 3, then reply CONTINUE)
 
@@ -54,6 +61,28 @@ def reply_text(prompt: str, args) -> str:
         f"Received {len(prompt)} chars ({resumed}) in {os.path.basename(args.workdir or os.getcwd())}."
         "\nSTATUS: CONTINUE"
     )
+
+
+def leave_a_child_running() -> int:
+    """A child in this process's group that holds none of its streams."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return child.pid
+
+
+def still_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            return fh.read().split(")")[-1].split()[0] != "Z"
+    except OSError:
+        return True
 
 
 def main() -> int:
@@ -135,7 +164,21 @@ def main() -> int:
             return 1
         print(json.dumps({"result": reply_text(prompt, args), "session_id": session}))
     elif args.mode == "hang":
-        time.sleep(600)
+        time.sleep(float(os.environ.get("FAKE_HANG_SECONDS", "600")))
+    elif args.mode == "mute":
+        sys.stdout.flush()
+        os.close(1)
+        os.close(2)
+        time.sleep(float(os.environ.get("FAKE_HANG_SECONDS", "600")))
+    elif args.mode == "linger":
+        assert args.pidfile
+        with open(args.pidfile, "w", encoding="utf-8") as fh:
+            fh.write(str(leave_a_child_running()))
+        if os.environ.get("FAKE_LINGER_OK"):
+            print(json.dumps({"result": reply_text(prompt, args), "session_id": session}))
+        else:
+            print("fatal: simulated crash", file=sys.stderr)
+            return 3
     elif args.mode == "spawn":
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
         assert args.pidfile
@@ -149,8 +192,22 @@ def main() -> int:
         with open(os.path.join(folder, f"{name}-{calls + 1}.txt"), "w",
                   encoding="utf-8") as fh:
             fh.write(prompt)
+        for earlier in sorted(os.listdir(folder)):
+            if not earlier.startswith(f"linger.{name}."):
+                continue
+            with open(os.path.join(folder, earlier), encoding="utf-8") as fh:
+                left_running = still_running(int(fh.read()))
+            if left_running:
+                with open(os.path.join(folder, f"overlap.{name}.{calls + 1}"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write(earlier)
         statuses = os.environ.get("FAKE_STATUSES", "CONTINUE").split(",")
         status = statuses[min(calls, len(statuses) - 1)]
+        if status == "LINGER":
+            with open(os.path.join(folder, f"linger.{name}.{calls + 1}.pid"), "w",
+                      encoding="utf-8") as fh:
+                fh.write(str(leave_a_child_running()))
+            status = "CRASH"
         if status == "HANG":
             time.sleep(600)
         if status == "SLOW":

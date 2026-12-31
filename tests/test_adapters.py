@@ -20,6 +20,9 @@ from quorumgit import adapters
 from quorumgit.config import Config
 
 FAKE = str(Path(__file__).with_name("fake_agent.py"))
+# Windows cannot check what an agent that exited by itself left running, so a
+# failed turn is never retried automatically there: it becomes uncertain.
+VERIFIES_EXIT = sys.platform != "win32"
 
 JSON_RESULT = """
 [result]
@@ -210,10 +213,24 @@ def test_timeout_kills_the_whole_process_tree(cfg, workdir, tmp_path):
         "'--workdir', '{workdir}'", f"'--workdir', '{{workdir}}', '--pidfile', '{pidfile}'")
     profile = _install(cfg, "fake-spawn", text)
     started = []
-    with pytest.raises(adapters.AdapterTimeout):
+    with pytest.raises(adapters.AdapterTimeout) as timed_out:
         adapters.run(profile, "x", workdir=workdir, on_start=started.append)
     assert started and isinstance(started[0], int)
     grandchild = int(pidfile.read_text())
+    if sys.platform == "win32":
+        # Windows finds a process's descendants only by parent-process number,
+        # which is bound to nothing: a kill that follows it can land on an
+        # unrelated process. So only the agent itself is terminated (through
+        # its handle), and the survivors are reported rather than hunted.
+        import signal
+        try:
+            assert "descendants" in str(timed_out.value)
+            assert not _alive(started[0])
+            assert _alive(grandchild)
+        finally:
+            os.kill(grandchild, signal.SIGTERM)  # the test's own grandchild
+        return
+    assert "process group" in str(timed_out.value)
     deadline = time.monotonic() + 10
     while _alive(grandchild) and time.monotonic() < deadline:
         time.sleep(0.1)
@@ -227,7 +244,7 @@ def test_kill_group_treats_eperm_from_an_exited_group_as_gone(monkeypatch):
     kill_group: the timeout and interrupt paths call it while a turn is ending,
     and the leader must still be reaped."""
     proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
-    proc.wait()
+    assert adapters.wait_unreaped(proc, 10) or proc.returncode is not None
 
     def zombie_group(pgid, sig):
         raise PermissionError(1, "Operation not permitted")
@@ -235,6 +252,57 @@ def test_kill_group_treats_eperm_from_an_exited_group_as_gone(monkeypatch):
     monkeypatch.setattr(adapters.os, "killpg", zombie_group)
     adapters.kill_group(proc)  # must not raise
     assert proc.returncode is not None
+
+
+def test_timeout_is_measured_from_the_start_of_the_process(cfg, workdir):
+    """Work done between starting the agent and waiting for it (recording it,
+    which can block on the store) must not extend the agent's deadline."""
+    profile = _install(cfg, "fake-hang", _profile_text("hang", timeout=2))
+    began = time.monotonic()
+    with pytest.raises(adapters.AdapterTimeout):
+        adapters.run(profile, "x", workdir=workdir, on_start=lambda pid: time.sleep(1.5))
+    assert time.monotonic() - began < 3.2
+
+
+def test_before_start_can_refuse_the_launch(cfg, workdir):
+    profile = _install(cfg, "fake-json", _profile_text("json"))
+    track = adapters.Invocation()
+    started = []
+
+    def refuse():
+        raise RuntimeError("not now")
+
+    with pytest.raises(RuntimeError, match="not now"):
+        adapters.run(profile, "x", workdir=workdir, before_start=refuse,
+                     on_start=started.append, invocation=track)
+    assert started == []
+    assert (track.stage, track.pid, track.reaped) == ("not_started", None, False)
+
+
+def test_invocation_reports_what_became_of_the_process(cfg, workdir):
+    done = adapters.Invocation()
+    adapters.run(_install(cfg, "fake-json", _profile_text("json")), "x",
+                 workdir=workdir, invocation=done)
+    assert (done.stage, done.reaped, done.terminated) == ("started", True, False)
+    assert isinstance(done.pid, int)
+
+    hung = adapters.Invocation()
+    with pytest.raises(adapters.AdapterTimeout) as timed_out:
+        adapters.run(_install(cfg, "fake-hang", _profile_text("hang", timeout=1)), "x",
+                     workdir=workdir, invocation=hung)
+    assert (hung.stage, hung.reaped, hung.terminated) == ("started", True, True)
+    # POSIX: the whole group was killed while its leader was unreaped.
+    # Windows: only the process itself can be terminated safely.
+    assert hung.contained is (sys.platform != "win32")
+    assert ("process group" in str(timed_out.value)) is (sys.platform != "win32")
+
+    missing = adapters.Invocation()
+    absent = _install(cfg, "fake-absent", _profile_text("json").replace(
+        f"executable = '{sys.executable}'",
+        f"executable = '{workdir / 'no-such-agent-cli'}'"))  # absolute, and absent
+    with pytest.raises(adapters.InvocationFailed):
+        adapters.run(absent, "x", workdir=workdir, invocation=missing)
+    assert (missing.stage, missing.pid) == ("not_started", None)
 
 
 def test_scratch_directory_is_removed(cfg, workdir, tmp_path, monkeypatch):
@@ -401,31 +469,6 @@ def test_probe_runs_the_profile_once_in_its_own_workdir(cfg, tmp_path):
                          check=False)
     assert cli.returncode == 0, cli.stderr
     assert "replied in" in cli.stdout and "session reported" in cli.stdout
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_kill_process_group_tolerates_eperm_for_a_zombie_group(monkeypatch):
-    """macOS answers EPERM for a group of unreaped zombies; that means gone."""
-    import signal
-    calls = []
-
-    def fake_killpg(pgid, sig):
-        calls.append(sig)
-        if sig == 0:
-            raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(os, "killpg", fake_killpg)
-    assert adapters.kill_process_group(12345) is True
-    assert calls == [signal.SIGTERM, 0]
-
-
-@pytest.mark.skipif(os.name != "posix", reason="POSIX process groups")
-def test_kill_process_group_reports_a_group_it_may_not_signal(monkeypatch):
-    def fake_killpg(pgid, sig):
-        raise PermissionError(1, "Operation not permitted")
-
-    monkeypatch.setattr(os, "killpg", fake_killpg)
-    assert adapters.kill_process_group(12345) is False
 
 
 def test_reported_error_in_a_json_lines_result_is_a_failure(cfg):
@@ -1095,7 +1138,8 @@ def test_qg01_dispatcher_preserves_session_on_identity_mismatch(tmp_path, iso_ho
                 {"FAKE_REPORT_SESSION": "session-hijack", "FAKE_RECORD_SESSION": "session-hijack"},
             )
             r3 = disp.step()
-            assert r3 is not None and r3.outcome == "retry"
+            assert r3 is not None
+            assert r3.outcome == ("retry" if VERIFIES_EXIT else "uncertain")
             assert "different session id" in r3.detail
             # Seat session must remain unchanged (neither hijacked nor cleared as SessionLost).
             sessions_after = {
@@ -1680,7 +1724,7 @@ def test_pr51_unclassified_stderr_credentials_never_reach_db_audit_logs_or_alert
         disp.acquire()
         turn = disp.step("stderr-leak-check")
         assert turn is not None
-        assert turn.outcome == "failed"
+        assert turn.outcome == ("failed" if VERIFIES_EXIT else "uncertain")
         assert "unclassified_error: CLI exited with error (stderr omitted)" in turn.detail
         for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
             assert secret not in turn.detail

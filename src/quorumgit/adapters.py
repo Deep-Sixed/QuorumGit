@@ -106,12 +106,15 @@ not confine tools.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import glob
 import hashlib
 import json
 import os
 import re
+import select
+import selectors
 import shutil
 import signal
 import stat
@@ -137,6 +140,8 @@ RESULT_SOURCES = ("stdout_json", "stdout_jsonl", "out_file")
 SESSION_SOURCES = ("stdout_json", "stdout_jsonl", "none")
 MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 KILL_GRACE_SECONDS = 5.0
+# After the final signal: how long a process group is given to be seen empty.
+GROUP_EXIT_SECONDS = 5.0
 MAX_RECORD_BYTES = 64 * 1024 * 1024  # 64 MiB bounded record inspection cap
 _READ_CHUNK_BYTES = 64 * 1024
 _MAX_JSON_DEPTH = 128
@@ -208,7 +213,7 @@ class InstructionLeak(InvocationFailed):
 
 
 class AdapterTimeout(AdapterError):
-    """The program exceeded its timeout; its whole process group was killed."""
+    """The program exceeded its timeout and was stopped (see ``kill_group``)."""
 
 
 class SessionLost(AdapterError):
@@ -1709,78 +1714,460 @@ def parse_output(
 
 
 _POSIX = os.name == "posix"
-# Windows: a new process group so taskkill /T can reach every descendant.
+# Windows: the agent is started in a process group of its own.
 _CREATIONFLAGS = 0 if _POSIX else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 
 
-def kill_group(proc: subprocess.Popen) -> None:
-    """Terminate the process and every descendant, then reap it."""
+@dataclass
+class Invocation:
+    """What ``run`` did with the process it started, filled in as it goes.
+
+    A caller that must account for the process afterwards (the dispatcher)
+    passes one in and reads it whether ``run`` returned or raised.
+
+    ``stage``     not_started | starting | started. ``starting`` means a start
+                  was attempted and ``run`` cannot say whether a process
+                  exists.
+    ``pid``       the process, once it exists.
+    ``reaped``    ``run`` collected its exit status.
+    ``terminated``  ``run`` had to stop it (timeout or interruption).
+    ``contained``   the return value of ``kill_group``: the agent's whole
+                  process group was signalled while its number was known to
+                  be the agent's, and nothing was then seen running in it.
+                  ``run`` asks for this on every path, including an agent
+                  that exited by itself.
+    ``unchecked``   the agent exited by itself on a platform (Windows) where
+                  nothing can be said about what it left running.
+    """
+
+    stage: str = "not_started"
+    pid: int | None = None
+    reaped: bool = False
+    terminated: bool = False
+    contained: bool = False
+    unchecked: bool = False
+
+
+def process_start_time(pid: int) -> str | None:
+    """The kernel's start time of a process (Linux), as opaque evidence.
+
+    Recorded next to a pid so that a person reading an alert can tell whether
+    the number still names the same process. Nothing is ever signalled on the
+    strength of it. None where the platform does not expose it.
+    """
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            fields = fh.read().rsplit(")", 1)[-1].split()
+        return fields[19] if len(fields) > 19 and fields[19].isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+# What can be said of a child process without collecting it.
+_RUNNING = "running"   # this process's child, still running
+_EXITED = "exited"     # this process's child, exited and not yet collected
+_LOST = "lost"         # not waitable: collected by Popen, by the kernel, or by
+                       # other code in this process. Its number names nothing
+                       # this process owns and may already name something else.
+_UNKNOWN = "unknown"   # this platform offers no way to ask
+
+
+def _libc_waitid() -> Callable[[int, int], tuple[int, int, int]] | None:
+    """``waitid`` from the C library, for macOS before Python 3.13 (no
+    ``os.waitid``). Returns (result, errno, si_pid) or None if unavailable."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        function = libc.waitid
+    except (ImportError, OSError, AttributeError):
+        return None
+    function.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+    function.restype = ctypes.c_int
+
+    def call(pid: int, flags: int) -> tuple[int, int, int]:
+        info = ctypes.create_string_buffer(256)  # siginfo_t, zero-filled
+        ctypes.set_errno(0)
+        result = function(1, pid, info, flags)   # P_PID
+        # Darwin's siginfo_t: si_signo, si_errno, si_code, then si_pid.
+        return result, ctypes.get_errno(), int.from_bytes(
+            info.raw[12:16], sys.byteorder, signed=True)
+
+    return call
+
+
+_LIBC_WAITID = None if hasattr(os, "waitid") else _libc_waitid()
+_DARWIN_WNOWAIT = 0x20
+
+
+def _peek(proc: subprocess.Popen) -> str:
+    """Ask the kernel about a child without collecting it or signalling it."""
+    if proc.returncode is not None:
+        # Collected through Popen. The kernel is not asked: by now the number
+        # may name another of this process's children.
+        return _LOST
+    if sys.platform == "win32":
+        return _UNKNOWN
+    waitid = getattr(os, "waitid", None)
+    wexited, wnohang = getattr(os, "WEXITED", 0), getattr(os, "WNOHANG", 0)
+    if waitid is not None:
+        flags = wexited | wnohang | getattr(os, "WNOWAIT", 0)
+        try:
+            return _RUNNING if waitid(getattr(os, "P_PID", 0), proc.pid, flags) is None \
+                else _EXITED
+        except ChildProcessError:
+            return _LOST
+        except OSError:
+            return _UNKNOWN
+    if _LIBC_WAITID is None:
+        return _UNKNOWN
+    result, error, si_pid = _LIBC_WAITID(proc.pid, wexited | wnohang | _DARWIN_WNOWAIT)
+    if result == 0:
+        return _EXITED if si_pid == proc.pid else _RUNNING
+    return _LOST if error == errno.ECHILD else _UNKNOWN
+
+
+def _keeps_exited_children() -> bool:
+    """Does an exited child stay uncollected until this process collects it?
+
+    Only with SIGCHLD at its default. If it is ignored the kernel collects a
+    child the moment it exits; if it is handled, the handler may. Either way
+    the child's number can be released, and reused, between any check made
+    here and the signal that follows it.
+    """
+    sigchld = getattr(signal, "SIGCHLD", None)
+    return sigchld is not None and signal.getsignal(sigchld) is signal.SIG_DFL
+
+
+def containment_problem() -> str | None:
+    """Why an agent started now could not be stopped safely, or None.
+
+    A caller that must be able to stop what it starts (the dispatcher) asks
+    this first and starts nothing while there is an answer.
+    """
+    if sys.platform == "win32":
+        return None  # the process itself is stopped through its handle
+    if not _keeps_exited_children():
+        return ("SIGCHLD is not at its default in this process, so an exited "
+                "agent's process number can be released before the agent is "
+                "collected and nothing could be signalled safely")
+    if getattr(os, "waitid", None) is None and _LIBC_WAITID is None:
+        return ("this platform offers no way to check an agent process without "
+                "collecting it, so nothing could be signalled safely")
+    return None
+
+
+def _proc_hides_processes(mounts: str) -> bool:
+    """From the text of /proc/mounts: might /proc not show every process?
+
+    A /proc mounted with ``hidepid`` hides other users' processes from an
+    unprivileged reader, which are exactly the ones a group signal cannot
+    reach. Anything other than a plain process listing at /proc counts too.
+    """
+    found = False
+    for line in mounts.splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[1] != "/proc":
+            continue
+        if fields[2] != "proc":
+            return True
+        found = True
+        for option in fields[3].split(","):
+            if option.startswith("hidepid=") and option[len("hidepid="):] not in ("0", "off"):
+                return True
+    return not found
+
+
+def _proc_state(path: str) -> list[str] | None:
+    """The fields after the name in a /proc stat file: state, parent, group, ...
+    None if the process or thread has gone since it was listed."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def _linux_group(pgid: int) -> dict[int, bool] | None:
+    """Every process in group ``pgid`` that /proc shows, and whether it runs."""
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            if _proc_hides_processes(fh.read()):
+                return None
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return None  # this /proc describes some other set of processes
+        members: dict[int, bool] = {}
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            fields = _proc_state(f"/proc/{name}/stat")
+            if fields is None or int(fields[2]) != pgid:
+                continue
+            running = fields[0] not in ("Z", "X")
+            if not running:
+                # A process whose first thread has exited is shown as a
+                # zombie while its other threads run on.
+                try:
+                    threads = os.listdir(f"/proc/{name}/task")
+                except (FileNotFoundError, ProcessLookupError):
+                    threads = []
+                for thread in threads:
+                    state = _proc_state(f"/proc/{name}/task/{thread}/stat")
+                    if state is not None and state[0] not in ("Z", "X"):
+                        running = True
+                        break
+            members[int(name)] = running
+        return members
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+_PS = "/bin/ps"
+
+
+def _ps_group(pgid: int) -> dict[int, bool] | None:
+    """The same from ``ps``, which on macOS lists every user's processes."""
+    try:
+        listed = subprocess.run(
+            [_PS, "-A", "-o", "pid=", "-o", "pgid=", "-o", "stat="],
+            stdin=subprocess.DEVNULL, capture_output=True, check=False,
+            timeout=GROUP_EXIT_SECONDS, env={"LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if listed.returncode != 0:
+        return None
+    members: dict[int, bool] = {}
+    for line in listed.stdout.decode("ascii", errors="replace").splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if len(fields) < 2 or not (fields[0].isdigit() and fields[1].isdigit()):
+            return None  # not the listing that was asked for
+        if int(fields[1]) != pgid:
+            continue
+        if len(fields) < 3:
+            return None
+        members[int(fields[0])] = not fields[2].startswith("Z")
+    return members
+
+
+def _live_group_members(pgid: int) -> list[int] | None:
+    """The processes still running in process group ``pgid``, whoever owns
+    them; or None if that cannot be established.
+
+    Only meaningful while the caller holds the group's leader uncollected:
+    the leader must itself appear in the listing, exited or not, or the
+    answer is None. Sends no signal. A group signal says nothing about this:
+    it succeeds when it reaches any one member, and reports no error for
+    members it may not signal (another user's, such as an agent's ``sudo``
+    helper).
+    """
+    if sys.platform.startswith("linux"):
+        members = _linux_group(pgid)
+    elif sys.platform == "darwin":
+        members = _ps_group(pgid)
+    else:
+        members = None  # no listing has been qualified for this platform
+    if members is None or pgid not in members:
+        return None
+    return sorted(pid for pid, running in members.items() if running)
+
+
+def _group_emptied(pgid: int, deadline: float) -> bool:
+    """Wait until nothing is seen running in the group. False if something
+    still is at the deadline, or as soon as that cannot be established."""
+    pause = 0.01
+    while True:
+        running = _live_group_members(pgid)
+        if running is None:
+            return False
+        if not running:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(pause)
+        pause = min(pause * 2, 0.1)
+
+
+def _held(proc: subprocess.Popen) -> bool:
+    """Is the process, right now, this process's own uncollected child, and
+    bound to stay that way until this process collects it?"""
+    return _keeps_exited_children() and _peek(proc) in (_RUNNING, _EXITED)
+
+
+def kill_group(proc: subprocess.Popen) -> bool:
+    """Stop the process group of a child this caller started, then reap it.
+
+    The only thing that makes a process number safe to signal is that the
+    process is this caller's own uncollected child: until it is collected,
+    the kernel cannot give its number (which is also its process-group
+    number) to anything else. ``Popen.returncode`` being unset does not show
+    that: with SIGCHLD ignored the kernel collects a child by itself, and
+    other code in this process can collect it too. So the kernel is asked,
+    without collecting, immediately before each signal, and nothing is sent
+    unless it answers that the child is still this process's own and SIGCHLD
+    is at its default (so the child stays uncollected once it exits).
+
+    A signal that was sent is not a group that was stopped: a group signal
+    succeeds if it reaches any one member and skips, without an error, the
+    members this process may not signal. So after the last signal the group
+    is listed, while the uncollected child still pins its number, until
+    nothing is seen running in it.
+
+    Returns True only when nothing was left running in the group and the
+    child was still held after all of that, which shows it was held for
+    every signal and for the listing. Returns False, having sent nothing
+    further, as soon as any of it cannot be established; and always on
+    Windows, which offers no way to bind a kill to a process's descendants,
+    so only the process itself is terminated, through the handle this caller
+    holds. A caller must treat False as "something may still be running",
+    never as an error to retry. This never waits without a bound for a
+    process it has not been able to stop.
+    """
     # sys.platform (not os.name) so type checkers narrow per platform.
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-            capture_output=True, check=False,
-        )
-    else:
-        # The group is one this process created (start_new_session), so EPERM
-        # cannot mean "someone else's": macOS returns it, instead of ESRCH, for
-        # a group whose remaining members have all exited but are not yet
-        # reaped. Either way there is nothing left that can run.
+        if proc.returncode is not None:
+            return False
+        # Popen.kill() is TerminateProcess on the handle Popen holds: bound
+        # to the process itself, whatever has happened to its number. Its
+        # descendants are found only by parent-process number, which is not
+        # bound to anything, so they are left alone and reported.
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        except OSError:
             pass
-        try:
-            proc.wait(timeout=KILL_GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-    proc.wait()
-
-
-def kill_process_group(pgid: int) -> bool:
-    """Kill a process group recorded earlier (no Popen object). True if found."""
-    if sys.platform == "win32":
-        done = subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pgid)],
-            capture_output=True, check=False,
-        )
-        return done.returncode == 0
+        proc.wait()
+        return False
+    if not _held(proc):
+        proc.poll()  # never blocks; collects it if that is still possible
+        return False
+    # macOS returns EPERM, instead of ESRCH, for a group whose remaining
+    # members have all exited but are not yet reaped. The group is one this
+    # process created (start_new_session) and still pins, so EPERM cannot
+    # mean "someone else's". Either way there is nothing left that can run.
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
-        return False  # gone, or not ours to signal
-    deadline = time.monotonic() + KILL_GRACE_SECONDS
-    while time.monotonic() < deadline:
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return True
-        except PermissionError:
-            # macOS reports EPERM for a group whose only members are zombies
-            # (exited, not yet reaped): nothing left that can run.
-            return True
-        time.sleep(0.1)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
+        os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
         pass
+    deadline = time.monotonic() + KILL_GRACE_SECONDS
+    while time.monotonic() < deadline and _peek(proc) == _RUNNING:
+        time.sleep(0.05)
+    if not _held(proc):
+        proc.poll()
+        return False
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    # Neither the signals' success nor the errors ignored above say what is
+    # left: only the listing does.
+    deadline = time.monotonic() + GROUP_EXIT_SECONDS
+    emptied = _group_emptied(proc.pid, deadline)
+    exited = wait_unreaped(proc, max(0.0, deadline - time.monotonic()))
+    if not _held(proc):
+        proc.poll()
+        return False
+    if not exited:
+        return False  # still running after SIGKILL: not waited for
+    proc.wait()
+    return emptied
+
+
+def wait_unreaped(proc: subprocess.Popen, timeout: float) -> bool:
+    """Wait up to ``timeout`` seconds for the process to stop running.
+
+    True if it is no longer running. On POSIX the process is not collected,
+    so a caller can still stop its group safely afterwards with
+    ``kill_group``; True is also the answer for a process that is no longer
+    this caller's to wait for, which ``kill_group`` will then refuse to
+    signal. On Windows, and where there is no way to ask without collecting,
+    this is ``proc.wait``.
+    """
+    deadline = time.monotonic() + timeout
+    pause = 0.001
+    while sys.platform != "win32":
+        state = _peek(proc)
+        if state == _UNKNOWN:
+            break
+        if state != _RUNNING:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(pause)
+        pause = min(pause * 2, 0.02)
+    try:
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        return False
     return True
 
 
-def boot_time() -> int | None:
-    """When this machine last booted (Linux), to avoid killing a reused PID."""
+# As subprocess does: poll where there is one, and never more than the pipe
+# is guaranteed to take without blocking.
+_Selector = getattr(selectors, "PollSelector", selectors.SelectSelector)
+_PIPE_BUF = getattr(select, "PIPE_BUF", 512)
+
+
+def _close(*streams: Any) -> None:
+    for stream in streams:
+        try:
+            stream.close()
+        except (OSError, ValueError):
+            pass
+
+
+def _exchange(proc: subprocess.Popen[bytes], data: bytes,
+              timeout: float) -> tuple[bytes, bytes]:
+    """Send ``data`` to the process, read its output until both streams end,
+    and wait for it to exit: ``Popen.communicate``, except that on POSIX the
+    exited process is left uncollected.
+
+    ``communicate`` collects the process, after which nothing can be said, or
+    safely done, about what it left running in its process group. Raises
+    ``subprocess.TimeoutExpired`` like ``communicate``.
+    """
+    if sys.platform == "win32":
+        return proc.communicate(data, timeout=timeout)
+    deadline = time.monotonic() + timeout
+    late = subprocess.TimeoutExpired(proc.args, timeout)
+    stdin, stdout, stderr = proc.stdin, proc.stdout, proc.stderr
+    assert stdin is not None and stdout is not None and stderr is not None
+    received: dict[Any, list[bytes]] = {stdout: [], stderr: []}
+    pending = memoryview(data)
     try:
-        with open("/proc/stat", encoding="ascii") as fh:
-            for line in fh:
-                if line.startswith("btime "):
-                    return int(line.split()[1])
-    except OSError:
-        pass
-    return None
+        with _Selector() as selector:
+            if pending:
+                selector.register(stdin, selectors.EVENT_WRITE)
+            else:
+                _close(stdin)
+            selector.register(stdout, selectors.EVENT_READ)
+            selector.register(stderr, selectors.EVENT_READ)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise late
+                for key, _ in selector.select(remaining):
+                    if key.fileobj is stdin:
+                        try:
+                            pending = pending[os.write(key.fd, pending[:_PIPE_BUF]):]
+                        except BrokenPipeError:
+                            pending = pending[:0]  # it stopped reading
+                        if not pending:
+                            selector.unregister(stdin)
+                            _close(stdin)
+                        continue
+                    chunk = os.read(key.fd, 32768)
+                    if chunk:
+                        received[key.fileobj].append(chunk)
+                    else:
+                        selector.unregister(key.fileobj)
+        if not wait_unreaped(proc, deadline - time.monotonic()):
+            raise late
+    finally:
+        _close(stdin, stdout, stderr)
+    return b"".join(received[stdout]), b"".join(received[stderr])
 
 
 def run(
@@ -1789,16 +2176,25 @@ def run(
     *,
     workdir: Path,
     session: str | None = None,
+    before_start: Callable[[], None] | None = None,
     on_start: Callable[[int], None] | None = None,
     base_env: Mapping[str, str] | None = None,
+    invocation: Invocation | None = None,
 ) -> AdapterResult:
     """Invoke the profile's program once and return its authoritative reply.
 
-    ``on_start`` receives the child's process-group id as soon as it exists,
-    so a caller can record it before waiting (and kill it after a crash). If
-    this call is interrupted for any reason, the whole process group is
-    killed before the interruption propagates.
+    ``before_start`` runs immediately before the process is created; raising
+    from it prevents the start. ``on_start`` receives the child's process id
+    (also its process-group id) as soon as it exists, so a caller can record
+    it before waiting. If this call is interrupted for any reason, including
+    an error raised by ``on_start``, the process is stopped with
+    ``kill_group`` before the interruption propagates.
+
+    The profile's timeout is measured from the moment the process exists, so
+    time spent in ``on_start`` cannot extend it. ``invocation``, when given,
+    is filled in with what became of the process.
     """
+    track = invocation if invocation is not None else Invocation()
     workdir = Path(os.path.abspath(workdir))
     record_isolated = profile.isolation is not None and bool(profile.isolation.records)
     if record_isolated and session is not None and not _valid_session_id(session):
@@ -1814,8 +2210,10 @@ def run(
     scratch = Path(tempfile.mkdtemp(prefix="quorumgit-adapter-"))
     out_file = scratch / "reply.txt" if profile.result.source == "out_file" else None
     argv = build_argv(profile, workdir=workdir, session=session, out_file=out_file)
-    started = time.monotonic()
     try:
+        if before_start is not None:
+            before_start()
+        track.stage = "starting"
         try:
             proc: subprocess.Popen[bytes] = subprocess.Popen(
                 argv,
@@ -1828,24 +2226,64 @@ def run(
                 creationflags=_CREATIONFLAGS,
             )
         except OSError as exc:
+            track.stage = "not_started"
             raise InvocationFailed(f"{profile.name}: cannot start {argv[0]}: {exc}") from exc
+        started = time.monotonic()
+        track.pid = proc.pid
+        track.stage = "started"
         try:
             if on_start is not None:
                 on_start(proc.pid)
-            out, err = proc.communicate(prompt.encode("utf-8"),
-                                        timeout=profile.timeout_seconds)
+            # Measured from the start of the process: nothing done between
+            # starting it and waiting for it can extend its deadline.
+            remaining = profile.timeout_seconds - (time.monotonic() - started)
+            out, err = _exchange(proc, prompt.encode("utf-8"), max(0.0, remaining))
         except subprocess.TimeoutExpired:
-            kill_group(proc)
+            track.terminated = True
+            track.contained = kill_group(proc)
+            track.reaped = proc.returncode is not None
+            if track.contained:
+                outcome = f"process group {proc.pid} killed."
+            elif sys.platform == "win32":
+                outcome = (f"process {proc.pid} stopped; its descendants, if any, "
+                           "were not and may still be running.")
+            elif track.reaped:
+                outcome = (f"process {proc.pid} is no longer running, but its "
+                           "process group could not be stopped safely; its "
+                           "descendants, if any, may still be running.")
+            else:
+                outcome = (f"process {proc.pid} could not be stopped safely; it "
+                           "and its descendants may still be running.")
             raise AdapterTimeout(
-                f"{profile.name} exceeded {profile.timeout_seconds}s; "
-                f"process group {proc.pid} killed."
+                f"{profile.name} exceeded {profile.timeout_seconds}s; {outcome}"
             ) from None
         except BaseException:
             # Interrupted (Ctrl-C, a stop signal, an error in on_start): the
             # agent runs in its own process group, so it would otherwise keep
             # running orphaned. Stop it before letting the interruption through.
-            kill_group(proc)
+            track.terminated = True
+            track.contained = kill_group(proc)
+            track.reaped = proc.returncode is not None
             raise
+        status_lost = False
+        if sys.platform == "win32":
+            track.unchecked = True
+        else:
+            # Collected by something other than this call: Popen will report
+            # an exit status of 0 for it, whatever it really was.
+            status_lost = proc.returncode is None and _peek(proc) == _LOST
+            # The agent has exited and is still uncollected, so its group
+            # number is still its own: stop whatever it left running there
+            # before anything else is started.
+            track.contained = kill_group(proc)
+        if proc.returncode is None:
+            proc.wait()  # it has exited; this only collects it
+        track.reaped = True
+        if status_lost:
+            raise InvocationFailed(
+                f"{profile.name}: the exit status of process {proc.pid} could not "
+                "be collected, so its output is not trusted and what it started "
+                "could not be checked.")
         stdout = out.decode("utf-8", errors="replace")
         stderr = err.decode("utf-8", errors="replace")
         if proc.returncode != 0:
@@ -2130,6 +2568,7 @@ __all__ = [
     "AdapterTimeout",
     "Counters",
     "InstructionLeak",
+    "Invocation",
     "InvocationFailed",
     "Isolation",
     "Observe",
@@ -2142,15 +2581,16 @@ __all__ = [
     "check",
     "isolation_problems",
     "kill_group",
-    "kill_process_group",
     "list_profiles",
     "load_profile",
     "parse_output",
     "parse_profile",
     "probe",
+    "process_start_time",
     "profiles_dir",
     "read_validated_session_records",
     "run",
     "session_record_paths",
     "verify_session_record",
+    "wait_unreaped",
 ]

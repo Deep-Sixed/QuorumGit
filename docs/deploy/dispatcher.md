@@ -134,9 +134,67 @@ immediately: the agent's process group is killed and the turn is marked
 agent did, then `quorumgit room requeue <room>`.
 
 **After a crash or reboot.** Only one dispatcher runs at a time. A new one
-waits for the previous lease to expire (60 seconds by default), kills any
-agent process group the previous one left running in the same boot, and
-marks those turns `uncertain`.
+waits for the previous lease to expire (60 seconds by default), then marks
+every turn the previous one left running `uncertain` and raises an alert for
+each.
+
+It does **not** stop the agents the previous dispatcher left running, and it
+sends no signal to anything. All it knows of them is a process number in the
+store, and by then that number may belong to an unrelated program; killing
+the wrong process is worse than leaving an orphan. The alert says the turn's
+cleanup is `unverified` and gives the recorded process number as a lead. What
+you do:
+
+```bash
+quorumgit room alerts                      # which turn, which agent, which pid was recorded
+ps -o pid,ppid,pgid,lstart,command -p <pid>   # is it still that agent? (compare the start time)
+# stop it yourself if it is, and anything it started
+quorumgit room requeue <room> --acknowledge-unverified-cleanup
+```
+
+Without `--acknowledge-unverified-cleanup` the re-queue is refused: starting
+a second agent beside one that may still be running is your decision, and it
+is recorded with your name. After a reboot nothing can still be running, but
+QuorumGit does not conclude that for you; the acknowledgement is the same.
+
+`systemctl --user stop` with the shipped unit does not have this problem: the
+dispatcher finishes or stops its own agent before it exits. It arises when
+the dispatcher is killed outright (`kill -9`, the OOM killer, power loss).
+
+**"Refusing to start agents: SIGCHLD is not at its default".** The
+dispatcher can only stop an agent safely while the operating system keeps the
+exited agent for it, and that needs SIGCHLD at its default. A dispatcher
+launched by something that ignores SIGCHLD inherits that and refuses to run.
+The shipped systemd unit does not have this problem; a wrapper script or
+supervisor that sets `trap '' CHLD` (or the equivalent) does. Start the
+dispatcher without it.
+
+**Programs an agent leaves running.** On Linux and macOS, when an agent
+exits, whatever it left running in its process group is stopped before the
+next turn or retry starts, and the group is then checked to be empty. If an
+agent CLI has a helper that must outlive a turn, it has to start its own
+session; QuorumGit then neither stops nor reports it.
+
+If something in the group is still running afterwards, the turn becomes
+`uncertain` with an alert saying its cleanup is `unverified`, and it is not
+retried. The usual cause is a helper the agent started as another user
+(through `sudo`), which the dispatcher is not allowed to signal. Find it
+with `ps -A -o pid,user,pgid,command` (the agent's process number in the
+alert is the process-group number to look for in the third column), stop it
+yourself, then re-queue with the acknowledgement. The same happens on every turn if `/proc` is mounted with
+`hidepid`, because the dispatcher then cannot see other users' processes to
+check; run the dispatcher where it can.
+
+**Windows.** A timed-out or interrupted agent is stopped, but not the
+programs it started: Windows can only find those by parent-process number,
+which is not tied to anything. The alert says so, the turn's cleanup is
+`unverified`, and re-queuing needs the same acknowledgement. When an agent
+exits by itself, nothing it started can be checked or stopped either. So on
+Windows **no failed turn is retried automatically**: a crash, an error or a
+lost session leaves the turn `uncertain` with an alert, and it waits for
+`room requeue --acknowledge-unverified-cleanup`. Turns that succeed carry on
+without an alert. Windows is not suitable for unattended operation until
+agents run inside a job object (a later ticket).
 
 **Upgrading QuorumGit.** Stop the service, upgrade, run `quorumgit init`
 (applies new migrations), start the service.

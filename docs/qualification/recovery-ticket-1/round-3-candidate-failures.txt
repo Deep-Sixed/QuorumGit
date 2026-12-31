@@ -1,0 +1,37 @@
+Round 3 regression tests (commit 44a5f9c) run against the candidate before this round,
+e95ee307599b49eeaa490c4f4b867667724e3024 (its source tree, with tests/test_process_cleanup.py,
+tests/test_recovery_hardening.py, tests/test_dispatcher.py and tests/test_adapters.py from 44a5f9c).
+Linux, Python 3.14.8, passwordless sudo available:
+pytest tests/test_process_cleanup.py tests/test_recovery_hardening.py --tb=no -rf
+
+...............FFFFFFFFFFFFFFFFFFFFFFFF......................................F.......FFF.........................................                                                                                                                  [100%]
+================================================================================================================ short test summary info =================================================================================================================
+FAILED tests/test_process_cleanup.py::test_kill_group_does_not_claim_a_group_it_could_not_empty - AssertionError: containment reported with a group member still running
+FAILED tests/test_process_cleanup.py::test_kill_group_reports_a_group_it_emptied - assert not True
+FAILED tests/test_process_cleanup.py::test_the_group_is_given_time_to_empty_and_no_longer - AttributeError: <module 'quorumgit.adapters' from '/tmp/qg-cand/src/quorumgit/adapters.py'> has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_an_empty_listing_does_not_stand_in_for_holding_the_child - AttributeError: <module 'quorumgit.adapters' from '/tmp/qg-cand/src/quorumgit/adapters.py'> has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_kill_group_does_not_claim_a_group_with_a_member_it_may_not_signal - AssertionError: containment reported with another user's process still running in the group
+FAILED tests/test_process_cleanup.py::test_a_group_that_cannot_be_listed_is_not_reported_contained - AssertionError: assert True is False
+FAILED tests/test_process_cleanup.py::test_the_listing_sees_what_is_left_in_a_group_and_nothing_else - AttributeError: module 'quorumgit.adapters' has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_the_listing_is_refused_once_the_leader_is_no_longer_there_to_pin_the_group - AttributeError: module 'quorumgit.adapters' has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_kill_group_does_not_wait_for_a_leader_its_signals_did_not_stop - AssertionError: assert True is False
+FAILED tests/test_process_cleanup.py::test_a_proc_that_cannot_be_trusted_makes_the_listing_unusable[hidden] - AttributeError: module 'quorumgit.adapters' has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_cannot_be_trusted_makes_the_listing_unusable[foreign] - AttributeError: module 'quorumgit.adapters' has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_the_ps_listing_tells_running_members_from_exited_ones - AttributeError: module 'quorumgit.adapters' has no attribute '_PS'
+FAILED tests/test_process_cleanup.py::test_a_member_whose_first_thread_has_exited_is_still_running - AttributeError: module 'quorumgit.adapters' has no attribute '_live_group_members'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n-False] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=0 0 0\n-False] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=off 0 0\n-False] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=2 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=invisible 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=noaccess,gid=5 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime,hidepid=ptraceable 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[proc /proc proc rw,relatime 0 0\nproc /proc proc rw,hidepid=2 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides...
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[tmpfs /proc tmpfs rw 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[sysfs /sys sysfs rw 0 0\n-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_process_cleanup.py::test_a_proc_that_hides_other_users_processes_is_not_trusted[-True] - AttributeError: module 'quorumgit.adapters' has no attribute '_proc_hides_processes'
+FAILED tests/test_recovery_hardening.py::test_cleanup_is_complete_only_when_the_dispatcher_established_it[seen6-expected6] - AssertionError: assert ('complete', 'exited') == ('unverified', 'exited')
+FAILED tests/test_recovery_hardening.py::test_a_retry_does_not_start_beside_a_member_the_group_kill_did_not_reach - AssertionError: assert [('alpha', 'r... 'completed')] == [('alpha', 'uncertain')]
+FAILED tests/test_recovery_hardening.py::test_a_failed_turn_is_not_retried_where_an_exit_cannot_be_verified - AssertionError: assert [('alpha', 'r... 'completed')] == [('alpha', 'uncertain')]
+FAILED tests/test_recovery_hardening.py::test_a_reply_is_kept_without_an_alert_where_no_exit_can_be_verified - AssertionError: assert [('complete',...e', 'exited')] == [('unverified...d', 'exited')]
+28 failed, 101 passed in 43.50s

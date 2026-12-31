@@ -371,6 +371,7 @@ def test_upgrade_leaves_no_agent_with_authority(tmp_path):
         "012_rooms.sql",
         "013_dispatcher.sql",
         "014_mcp.sql",
+        "015_room_workers.sql",
     ]
     upgraded = store.connect(local)
     try:

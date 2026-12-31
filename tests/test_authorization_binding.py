@@ -49,6 +49,7 @@ UPGRADE_MIGRATIONS = [
     "012_rooms.sql",
     "013_dispatcher.sql",
     "014_mcp.sql",
+    "015_room_workers.sql",
 ]
 
 

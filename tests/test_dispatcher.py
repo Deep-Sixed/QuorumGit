@@ -21,6 +21,18 @@ from quorumgit.config import Config
 
 FAKE = str(Path(__file__).with_name("fake_agent.py"))
 OPERATOR = "dispatch-operator"
+# Windows has no safe way to stop a timed-out agent's descendants, so there a
+# timed-out turn's cleanup is "unverified": re-queuing it needs an
+# acknowledgement, and it raises an alert even if its delivery was cancelled.
+CONTAINS_ON_TIMEOUT = sys.platform != "win32"
+# Windows cannot check what an agent that exited by itself left running, so a
+# failed turn is never retried automatically there: it becomes uncertain.
+VERIFIES_EXIT = sys.platform != "win32"
+retries_automatically = pytest.mark.skipif(
+    not VERIFIES_EXIT,
+    reason="Windows: an agent's exit cannot be verified, so nothing is retried "
+           "automatically (see test_a_failed_turn_is_not_retried_where_an_exit_"
+           "cannot_be_verified)")
 
 
 @pytest.fixture()
@@ -164,7 +176,8 @@ def test_timeout_makes_the_turn_uncertain_alerts_and_never_retries(env):
     assert _drain(cfg) == []  # a second dispatcher run does not retry it
     assert len(list(prompts.glob("alpha-*.txt"))) == 1
     assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]
-    rooms.requeue(conn, "r", actor=OPERATOR)
+    rooms.requeue(conn, "r", actor=OPERATOR,
+                  acknowledge_unverified_cleanup=not CONTAINS_ON_TIMEOUT)
     conn.commit()
     live = rooms.live_delivery(conn, rooms.get_room(conn, "r")["id"])
     assert live is not None and live["state"] == "pending"
@@ -194,7 +207,8 @@ def test_timeout_after_room_closes_does_not_stop_dispatcher(env, monkeypatch):
         ("r", "stale"), ("next", "completed"),
     ]
     assert _room_state(cfg)["room"]["outcome"] == "closed_by_owner"
-    assert rooms.alerts(conn) == []
+    assert [a["kind"] for a in rooms.alerts(conn)] == (
+        [] if CONTAINS_ON_TIMEOUT else ["uncertain"])
     stale = [e for e in audit.events(conn, limit=100)
              if e["event_type"] == "room.stale_result"]
     assert len(stale) == 1
@@ -361,13 +375,16 @@ def test_timeout_on_a_delivery_settled_elsewhere_is_dropped_and_audited(env, mon
     assert view["room"]["status"] == "running"
     assert view["live_delivery"]["state"] == "uncertain"
     assert view["live_delivery"]["error"] == "settled elsewhere"  # not overwritten
-    assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]  # no second alert
+    assert [a["kind"] for a in rooms.alerts(conn)] == (
+        ["uncertain"] if CONTAINS_ON_TIMEOUT  # no second alert
+        else ["uncertain", "uncertain"])  # but one for the unstopped descendants
     stale = _stale_events(conn)
     assert len(stale) == 1
     assert stale[0]["detail"]["after"] == "timeout"
     assert "uncertain" in stale[0]["detail"]["error"]
 
 
+@retries_automatically
 def test_crashing_agent_is_retried_then_the_room_fails(env):
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=2)
@@ -379,6 +396,7 @@ def test_crashing_agent_is_retried_then_the_room_fails(env):
     assert [a["kind"] for a in rooms.alerts(conn)] == ["failed"]
 
 
+@retries_automatically
 def test_failures_in_an_open_room_write_no_stale_event(env):
     """Control: with the room still open, a crash retries, fails and alerts as before."""
     cfg, conn, prompts = env
@@ -388,6 +406,7 @@ def test_failures_in_an_open_room_write_no_stale_event(env):
     assert [a["kind"] for a in rooms.alerts(conn)] == ["failed"]
 
 
+@retries_automatically
 def test_lost_session_is_rebriefed_with_earlier_conversation(env):
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CONTINUE,LOST,CONSENSUS",
@@ -460,7 +479,10 @@ def _alive(pid: int) -> bool:
     return str(pid) in out
 
 
-def test_restart_kills_an_orphaned_turn_and_marks_it_uncertain(env):
+def test_restart_leaves_an_orphaned_turn_running_and_marks_it_uncertain(env):
+    """Recovery knows the previous dispatcher's agent only as a number in the
+    store. It must not signal it: it reports, and leaves stopping it to a
+    person."""
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CONTINUE", "beta": "CONTINUE"})
     # A previous dispatcher claimed alpha's turn, started it, then died.
@@ -472,20 +494,37 @@ def test_restart_kills_an_orphaned_turn_and_marks_it_uncertain(env):
         creationflags=0 if os.name == "posix"
         else getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
-    rooms.record_worker(conn, claimed["id"], claimed["fence"], orphan.pid)
+    worker = rooms.open_worker(conn, claimed["id"], claimed["fence"],
+                               launched_by="dead-dispatcher",
+                               identity=dispatcher.host_identity())
+    rooms.start_worker(conn, worker, pid=orphan.pid,
+                       process_start=adapters.process_start_time(orphan.pid))
     conn.commit()
     try:
         results = _drain(cfg)
         assert [(r.agent, r.outcome) for r in results] == [("alpha", "uncertain")]
-        orphan.wait(timeout=10)
-        assert not _alive(orphan.pid)
+        time.sleep(1.0)
+        assert orphan.poll() is None, "recovery signalled a process it does not own"
         live = _room_state(cfg)["live_delivery"]
         assert live["state"] == "uncertain"
-        assert "process group" in live["error"]
-        assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]
+        assert f"recorded as {orphan.pid}" in live["error"]
+        assert "may still be running" in live["error"]
+        alerts = rooms.alerts(conn)
+        assert [a["kind"] for a in alerts] == ["uncertain"]
+        assert alerts[0]["detail"]["cleanup"] == "unverified"
+        assert alerts[0]["detail"]["requeue_requires_acknowledgement"] is True
+        recovered = [e for e in audit.events(conn, limit=100)
+                     if e["event_type"] == "room.worker_recovered"]
+        assert len(recovered) == 1
+        detail = recovered[0]["detail"]
+        assert (detail["pid"], detail["signalled"], detail["cleanup"]) == (
+            orphan.pid, False, "unverified")
+        if sys.platform == "linux":
+            assert detail["observed"]["process"] == "seen_running"
     finally:
         if orphan.poll() is None:
             orphan.kill()
+        orphan.wait(timeout=10)
 
 
 # ---------------------------------------------------------------- lease
@@ -650,9 +689,11 @@ def test_second_sigterm_interrupts_kills_the_agent_and_marks_uncertain(env):
     assert proc.returncode == 130, out
     live = _room_state(cfg)["live_delivery"]
     assert live["state"] == "uncertain"
-    pgid = conn.execute("SELECT worker_pgid FROM room_deliveries WHERE id = ?",
-                        (live["id"],)).fetchone()[0]
-    assert pgid and not _alive(pgid)
+    pid, cleanup = conn.execute(
+        "SELECT pid, cleanup FROM room_workers WHERE delivery_id = ?", (live["id"],)
+    ).fetchone()
+    assert pid and not _alive(pid)
+    assert cleanup == "complete"
     assert [a["kind"] for a in rooms.alerts(conn)] == ["uncertain"]
     assert conn.execute("SELECT count(*) FROM dispatcher_leases").fetchone()[0] == 0
 
@@ -671,13 +712,15 @@ def test_second_sigterm_after_room_closes_exits_as_interrupted(env):
     _room(conn, cfg, prompts, {"alpha": "HANG", "beta": "CONTINUE"})
 
     def pgid_recorded():
-        return conn.execute("SELECT worker_pgid FROM room_deliveries").fetchone()[0]
+        row = conn.execute("SELECT pid FROM room_workers").fetchone()
+        return row[0] if row else None
 
     proc = _start_cli_dispatcher(cfg)
     try:
         _wait_for(prompts / "alpha-1.txt")
         _wait_until(pgid_recorded)
         pgid = pgid_recorded()
+        assert pgid is not None
         closed = subprocess.run(
             [sys.executable, "-m", "quorumgit", "room", "close", "r", "--agent", OPERATOR],
             env={**os.environ, "QUORUMGIT_DATA_DIR": str(cfg.data_dir)},

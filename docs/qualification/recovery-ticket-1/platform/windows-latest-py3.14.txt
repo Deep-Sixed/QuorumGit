@@ -1,0 +1,36 @@
+
+== W0 environment / W6 nesting
+platform: Windows-2025Server-10.0.26100-SP0 | python: 3.14.11 | win32_ver: ('2025Server', '10.0.26100')
+this process already in a job (runner): True
+
+== W1 job membership and W2 kill-on-close through the lifeline
+supervisor report: {'already_in_a_job_before_assignment': True, 'job_created': True, 'assigned_self': True, 'assign_error': 0, 'self_in_new_job': True}
+workload: {'leader': 7344, 'child': 5508, 'detached': 3900, 'breakaway': 'refused: winerror 5'}
+members of the supervisor's job: {'leader': True, 'child': True, 'detached': True}
+-- W2: kill the dispatcher (lifeline closes); supervisor exits; the only job handle closes
+alive after 0.1s: {'supervisor': False, 'leader': False, 'child': False, 'detached': False}
+
+== W3/W5 handle-bound termination of the supervisor
+handle-bound check: creation time read through the handle equals the supervisor's own: True
+TerminateProcess(handle): True
+alive after 0.1s (supervisor killed, dispatcher still alive): {'supervisor': False, 'leader': False, 'child': False, 'detached': False}
+
+== W4 non-inheritance: what a leaked job handle does
+job handle made inheritable: True | members: {'leader': True, 'child': True, 'detached': True}
+alive 10s after the supervisor was killed (a leaked job handle keeps the job open): {'supervisor': False, 'leader': True, 'child': True, 'detached': True}
+alive after cleanup through held handles: {'supervisor': False, 'leader': False, 'child': False, 'detached': False}
+
+== W5b PID is pinned while a handle is open (bounded)
+handle held on exited process 656: 3000 spawns in 3.9s; PID handed to another process: False
+after closing the handle: 280 spawns in 0.4s; PID reused: True
+
+== W7 does taskkill /T follow a recycled parent PID? (bounded)
+attempt 1: PID 6640 reused by an unrelated process B after 138 spawns / 0.2s; C alive: True
+orphan C: 6692 | C's recorded parent PID: 6640 | A was: 6640 | B is: 6640
+creation times (100ns ticks): C = 134432136327637793 | B = 134432136329522563 | C created before its apparent parent B: True
+taskkill /F /T on the unrelated process B: SUCCESS: The process with PID 6640 (child process of PID 4480) has been terminated.
+C (whose recorded parent PID was recycled) alive after taskkill /T on B: True
+
+== cleanup evidence
+experiment processes still alive: []
+processes with an experiment marker on their command line: 0
