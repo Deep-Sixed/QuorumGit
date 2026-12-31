@@ -198,7 +198,7 @@ def test_recovery_reports_a_worker_whose_room_closed_after_the_dispatcher_died(e
         # The test's own disposable agent, recorded seconds ago by its own
         # dispatcher on this runner.
         if agent_pid and td._alive(agent_pid):
-            os.kill(agent_pid, signal.SIGKILL if POSIX else signal.SIGTERM)
+            os.kill(agent_pid, getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
 # -------------------------------------- F5: recovery tolerates a stale delivery

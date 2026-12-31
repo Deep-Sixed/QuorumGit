@@ -22,6 +22,8 @@ import test_dispatcher as td
 from quorumgit import adapters
 
 POSIX = os.name == "posix"
+# Looked up by name: neither exists on Windows, where these tests are skipped.
+SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 def sleeper() -> subprocess.Popen:
@@ -89,7 +91,8 @@ def test_kill_group_never_signals_a_group_whose_leader_it_has_reaped(monkeypatch
     assert proc.stdout is not None
     child = int(proc.stdout.readline())
     seen: list[tuple[int, int | None]] = []
-    real_killpg = os.killpg
+    real_killpg = getattr(os, "killpg", None)
+    assert real_killpg is not None
 
     def killpg(pgid, sig):
         seen.append((sig, proc.returncode))
@@ -99,7 +102,7 @@ def test_kill_group_never_signals_a_group_whose_leader_it_has_reaped(monkeypatch
     try:
         adapters.kill_group(proc)
         sent = [sig for sig, _ in seen if sig != 0]
-        assert signal.SIGKILL in sent
+        assert SIGKILL in sent
         assert all(returncode is None for sig, returncode in seen if sig != 0), (
             f"a signal was sent to the group after its leader was reaped: {seen}")
         assert proc.returncode is not None  # and it is reaped in the end
@@ -107,7 +110,7 @@ def test_kill_group_never_signals_a_group_whose_leader_it_has_reaped(monkeypatch
     finally:
         monkeypatch.undo()
         if td._alive(child):
-            os.kill(child, signal.SIGKILL)  # the test's own grandchild
+            os.kill(child, SIGKILL)  # the test's own grandchild
         proc.stdout.close()
 
 
