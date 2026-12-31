@@ -1,0 +1,55 @@
+# Scratch workflow: finding F10 on Linux and macOS, before and after its fix.
+# Lives only on the experiments branch; never merged.
+name: Partial group kill (scratch)
+
+on:
+  push:
+    branches:
+      - experiments/recovery-platform-feasibility
+    paths:
+      - experiments/recovery/partial_group_kill.py
+      - .github/workflows/partial-group-kill.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python-version: ["3.11", "3.14"]
+    env:
+      BEFORE: e95ee307599b49eeaa490c4f4b867667724e3024
+      AFTER: d720fbcee9a8cf82fd1f88108a1a544cb3f8bc3c
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Fetch the two trees under test
+        run: |
+          git fetch origin recovery-hardening-ticket-1
+          git worktree add ../before "$BEFORE"
+          git worktree add ../after "$AFTER"
+      - name: Probe
+        run: |
+          {
+            echo "=== before the fix: $BEFORE"
+            python -u experiments/recovery/partial_group_kill.py ../before/src
+            sleep 21
+            echo
+            echo "=== after the fix: $(git -C ../after rev-parse HEAD)"
+            python -u experiments/recovery/partial_group_kill.py ../after/src
+          } 2>&1 | tee output.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: partial-group-kill-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: output.txt
