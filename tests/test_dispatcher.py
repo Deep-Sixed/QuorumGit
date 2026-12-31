@@ -25,6 +25,14 @@ OPERATOR = "dispatch-operator"
 # timed-out turn's cleanup is "unverified": re-queuing it needs an
 # acknowledgement, and it raises an alert even if its delivery was cancelled.
 CONTAINS_ON_TIMEOUT = sys.platform != "win32"
+# Windows cannot check what an agent that exited by itself left running, so a
+# failed turn is never retried automatically there: it becomes uncertain.
+VERIFIES_EXIT = sys.platform != "win32"
+retries_automatically = pytest.mark.skipif(
+    not VERIFIES_EXIT,
+    reason="Windows: an agent's exit cannot be verified, so nothing is retried "
+           "automatically (see test_a_failed_turn_is_not_retried_where_an_exit_"
+           "cannot_be_verified)")
 
 
 @pytest.fixture()
@@ -376,6 +384,7 @@ def test_timeout_on_a_delivery_settled_elsewhere_is_dropped_and_audited(env, mon
     assert "uncertain" in stale[0]["detail"]["error"]
 
 
+@retries_automatically
 def test_crashing_agent_is_retried_then_the_room_fails(env):
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=2)
@@ -387,6 +396,7 @@ def test_crashing_agent_is_retried_then_the_room_fails(env):
     assert [a["kind"] for a in rooms.alerts(conn)] == ["failed"]
 
 
+@retries_automatically
 def test_failures_in_an_open_room_write_no_stale_event(env):
     """Control: with the room still open, a crash retries, fails and alerts as before."""
     cfg, conn, prompts = env
@@ -396,6 +406,7 @@ def test_failures_in_an_open_room_write_no_stale_event(env):
     assert [a["kind"] for a in rooms.alerts(conn)] == ["failed"]
 
 
+@retries_automatically
 def test_lost_session_is_rebriefed_with_earlier_conversation(env):
     cfg, conn, prompts = env
     _room(conn, cfg, prompts, {"alpha": "CONTINUE,LOST,CONSENSUS",

@@ -20,6 +20,9 @@ from quorumgit import adapters
 from quorumgit.config import Config
 
 FAKE = str(Path(__file__).with_name("fake_agent.py"))
+# Windows cannot check what an agent that exited by itself left running, so a
+# failed turn is never retried automatically there: it becomes uncertain.
+VERIFIES_EXIT = sys.platform != "win32"
 
 JSON_RESULT = """
 [result]
@@ -1135,7 +1138,8 @@ def test_qg01_dispatcher_preserves_session_on_identity_mismatch(tmp_path, iso_ho
                 {"FAKE_REPORT_SESSION": "session-hijack", "FAKE_RECORD_SESSION": "session-hijack"},
             )
             r3 = disp.step()
-            assert r3 is not None and r3.outcome == "retry"
+            assert r3 is not None
+            assert r3.outcome == ("retry" if VERIFIES_EXIT else "uncertain")
             assert "different session id" in r3.detail
             # Seat session must remain unchanged (neither hijacked nor cleared as SessionLost).
             sessions_after = {
@@ -1720,7 +1724,7 @@ def test_pr51_unclassified_stderr_credentials_never_reach_db_audit_logs_or_alert
         disp.acquire()
         turn = disp.step("stderr-leak-check")
         assert turn is not None
-        assert turn.outcome == "failed"
+        assert turn.outcome == ("failed" if VERIFIES_EXIT else "uncertain")
         assert "unclassified_error: CLI exited with error (stderr omitted)" in turn.detail
         for secret in ("YWxpY2U6c2VjcmV0", "PRIVATE_CANARY", "Basic"):
             assert secret not in turn.detail

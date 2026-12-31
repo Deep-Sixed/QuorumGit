@@ -642,7 +642,7 @@ def test_an_uncontained_timeout_in_a_closed_room_still_alerts(env, monkeypatch):
     ({"stage": "started", "pid": 7, "reaped": True, "contained": True},
      ("complete", "exited")),
     ({"stage": "started", "pid": 7, "reaped": True, "unchecked": True},
-     ("complete", "exited")),
+     ("unverified", "exited")),
     ({"stage": "started", "pid": 7, "reaped": True, "terminated": True,
       "unchecked": True}, ("unverified", "terminated")),
     ({"stage": "started", "pid": 7, "reaped": True, "terminated": True,
@@ -729,6 +729,108 @@ def test_a_reply_is_kept_but_alerted_when_its_process_group_could_not_be_checked
     alerts = rooms.alerts(conn)
     assert [a["kind"] for a in alerts] == ["uncertain", "uncertain"]
     assert all(a["detail"]["cleanup"] == "unverified" for a in alerts)
+
+
+# -------- F10: a retry never starts beside a helper the group kill did not reach
+
+
+@pytest.mark.skipif(not POSIX, reason="POSIX process groups")
+def test_a_retry_does_not_start_beside_a_member_the_group_kill_did_not_reach(
+        env, monkeypatch):
+    """The agent fails, leaving a child in its group that the group signal
+    does not reach (as when it runs as another user). The signal reports no
+    error. The turn must not be retried beside it, and the owner must hear."""
+    from test_process_cleanup import _leader_only
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "LINGER,CONSENSUS", "beta": "CONSENSUS"},
+             max_attempts=3)
+    _leader_only(monkeypatch)
+    monkeypatch.setattr(adapters, "GROUP_EXIT_SECONDS", 1.0, raising=False)
+    lingering = None
+    try:
+        results = td._drain(cfg)
+        monkeypatch.undo()
+        lingering = int((prompts / "linger.alpha.1.pid").read_text())
+        assert td._alive(lingering), "the test's precondition: the child survived"
+        assert [(r.agent, r.outcome) for r in results] == [("alpha", "uncertain")]
+        assert not (prompts / "alpha-2.txt").exists()
+        worker = _workers(conn)[0]
+        assert (worker["cleanup"], worker["end_reason"]) == ("unverified", "exited")
+        alerts = rooms.alerts(conn)
+        assert [a["kind"] for a in alerts] == ["uncertain"]
+        assert alerts[0]["detail"]["cleanup"] == "unverified"
+        with pytest.raises(rooms.RoomError, match="acknowledge"):
+            rooms.requeue(conn, "r", actor=OPERATOR)
+        conn.rollback()
+    finally:
+        monkeypatch.undo()
+        if lingering is None and (prompts / "linger.alpha.1.pid").exists():
+            lingering = int((prompts / "linger.alpha.1.pid").read_text())
+        if lingering and td._alive(lingering):
+            os.kill(lingering, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+# ------- Windows: no automatic retry where an exit cannot be verified at all
+
+
+def _exit_cannot_be_verified(monkeypatch) -> None:
+    """Leave each invocation as Windows leaves it when the agent exits by
+    itself: collected, with nothing known about what it started. On Windows
+    that is simply what happens; elsewhere it is imposed here."""
+    if not POSIX:
+        return
+    real_run = adapters.run
+
+    def run(*args, invocation=None, **kwargs):
+        track = invocation if invocation is not None else adapters.Invocation()
+        try:
+            return real_run(*args, invocation=track, **kwargs)
+        finally:
+            if track.stage == "started" and not track.terminated:
+                track.contained, track.unchecked = False, True
+
+    monkeypatch.setattr(adapters, "run", run)
+
+
+def test_a_failed_turn_is_not_retried_where_an_exit_cannot_be_verified(env, monkeypatch):
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CRASH,CONSENSUS", "beta": "CONSENSUS"},
+             max_attempts=3)
+    _exit_cannot_be_verified(monkeypatch)
+    results = td._drain(cfg)
+    assert [(r.agent, r.outcome) for r in results] == [("alpha", "uncertain")]
+    assert not (prompts / "alpha-2.txt").exists()
+    worker = _workers(conn)[0]
+    assert (worker["cleanup"], worker["end_reason"]) == ("unverified", "exited")
+    detail = store.json_loads(worker["detail"], {})
+    assert detail["descendants"] == "not_checked" and detail["limitation"]
+    alerts = rooms.alerts(conn)
+    assert [a["kind"] for a in alerts] == ["uncertain"]
+    assert alerts[0]["detail"]["cleanup"] == "unverified"
+    assert alerts[0]["detail"]["requeue_requires_acknowledgement"] is True
+    with pytest.raises(rooms.RoomError, match="acknowledge"):
+        rooms.requeue(conn, "r", actor=OPERATOR)
+    conn.rollback()
+    rooms.requeue(conn, "r", actor=OPERATOR, acknowledge_unverified_cleanup=True)
+    conn.commit()
+    assert td._room_state(cfg)["live_delivery"]["state"] == "pending"
+
+
+def test_a_reply_is_kept_without_an_alert_where_no_exit_can_be_verified(env, monkeypatch):
+    """Where nothing can ever be checked, a successful turn's record says so
+    and no alert is raised for it: an alert on every turn would say nothing
+    and bury the ones that matter."""
+    cfg, conn, prompts = env
+    td._room(conn, cfg, prompts, {"alpha": "CONSENSUS", "beta": "CONSENSUS"})
+    _exit_cannot_be_verified(monkeypatch)
+    results = td._drain(cfg)
+    assert [r.outcome for r in results] == ["completed", "completed"]
+    workers = _workers(conn)
+    assert [(w["cleanup"], w["end_reason"]) for w in workers] == [
+        ("unverified", "exited"), ("unverified", "exited")]
+    assert all(store.json_loads(w["detail"], {})["descendants"] == "not_checked"
+               for w in workers)
+    assert rooms.alerts(conn) == []
 
 
 # ------------------ F7: a dispatcher that cannot contain agents does not start any
@@ -911,6 +1013,7 @@ def test_recovery_stops_as_soon_as_the_lease_is_taken_over(env, monkeypatch):
 # ------------------------------------------------- invocation-specific records
 
 
+@td.retries_automatically
 def test_each_invocation_gets_its_own_record(env):
     cfg, conn, prompts = env
     td._room(conn, cfg, prompts, {"alpha": "CRASH", "beta": "CONTINUE"}, max_attempts=2)
@@ -929,9 +1032,12 @@ def test_a_completed_turn_ends_its_record_as_complete(env):
     cfg, conn, prompts = env
     td._room(conn, cfg, prompts, {"alpha": "CONSENSUS", "beta": "CONSENSUS"})
     td._drain(cfg)
+    # Windows: nothing the agent started can be checked once it has exited.
+    cleanup = "complete" if td.VERIFIES_EXIT else "unverified"
     assert [(w["state"], w["cleanup"], w["end_reason"]) for w in _workers(conn)] == [
-        ("ended", "complete", "exited"), ("ended", "complete", "exited"),
+        ("ended", cleanup, "exited"), ("ended", cleanup, "exited"),
     ]
+    assert rooms.alerts(conn) == []
 
 
 def test_a_timed_out_turn_records_what_cleanup_could_establish(env):
