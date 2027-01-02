@@ -417,3 +417,27 @@ def test_cli_accepts_a_proxy_host_named_in_the_environment(env):
     finally:
         proc.terminate()
         proc.wait(timeout=15)
+
+
+# ------------------------------------------------------------------ restarts
+
+
+def test_a_second_live_server_cannot_share_the_port(env, server):
+    cfg, _ = env
+    with pytest.raises(OSError):
+        mcp_http.McpHttpServer(cfg, "127.0.0.1", server.port)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX TIME_WAIT semantics")
+def test_a_restart_binds_past_time_wait_connections(env):
+    cfg, _ = env
+    first = mcp_http.McpHttpServer(cfg, "127.0.0.1", 0)
+    port = first.port
+    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+    accepted, _addr = first.socket.accept()
+    accepted.close()  # the server closes first, so its side holds TIME_WAIT
+    assert client.recv(1) == b""
+    client.close()
+    first.server_close()
+    second = mcp_http.McpHttpServer(cfg, "127.0.0.1", port)
+    second.server_close()
