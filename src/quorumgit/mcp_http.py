@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import signal
 import socket
 import sys
@@ -111,8 +112,12 @@ def _origins(extra: Iterable[str]) -> set[str]:
 
 class McpHttpServer(ThreadingHTTPServer):
     daemon_threads = True
-    # A reused port must not let a second server silently share the socket.
-    allow_reuse_address = False
+    # A second server must never silently share the port. On POSIX,
+    # SO_REUSEADDR only lets a restart bind past old TIME_WAIT connections; a
+    # live listener still refuses a second one. On Windows it would allow
+    # sharing, so it stays off there. SO_REUSEPORT allows sharing: never set.
+    allow_reuse_address = os.name == "posix"
+    allow_reuse_port = False
 
     def __init__(self, cfg: Config, host: str, port: int, *,
                  allowed_hosts: Iterable[str] = (),
